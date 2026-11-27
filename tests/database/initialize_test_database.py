@@ -17,6 +17,7 @@ from app.database.base import Base
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 TEST_PROJECT_REF = "dqptbbwbrrtfkjjhqbug"
 MIGRATION_OWNED_COLUMNS = {
+    "notifications": {"provider_reference"},
     "virtual_accounts": {"status", "retry_count", "last_retry_at", "next_retry_at", "last_error", "provisioned_at"},
     "transactions": {
         "card_amount",
@@ -27,6 +28,10 @@ MIGRATION_OWNED_COLUMNS = {
         "credited_currency",
         "credit_applied",
     },
+}
+MIGRATION_OWNED_TABLES = {
+    "admin_notification_submissions",
+    "admin_notification_recipient_claims",
 }
 
 
@@ -87,6 +92,10 @@ def baseline_metadata() -> MetaData:
     metadata = MetaData()
     for table in Base.metadata.tables.values():
         table.to_metadata(metadata)
+
+    for table_name in MIGRATION_OWNED_TABLES:
+        if table_name in metadata.tables:
+            metadata.remove(metadata.tables[table_name])
 
     for table_name, columns in MIGRATION_OWNED_COLUMNS.items():
         table = metadata.tables[table_name]

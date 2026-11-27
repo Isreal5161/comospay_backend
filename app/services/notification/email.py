@@ -43,6 +43,9 @@ class EmailNotificationService:
         email_type: str | None = None,
         html_body: str | None = None,
         plain_text_body: str | None = None,
+        retryable_errors: tuple[type[BaseException], ...] | None = None,
+        timeout_enabled: bool = True,
+        admin_campaign_execution: bool = False,
     ) -> dict[str, Any]:
         """Send a generic transactional email through the configured email provider stack."""
         recipients_normalized = self._normalize_recipients(recipients)
@@ -70,6 +73,7 @@ class EmailNotificationService:
             "email_type": email_type,
             "sent_at": self._now_iso(),
             "html_body": html_body or None,
+            "admin_campaign_execution": admin_campaign_execution,
         }
         provider_operation = self._resolve_provider_operation(provider_operation, payload)
 
@@ -80,11 +84,18 @@ class EmailNotificationService:
                 validate=self._validate_email_payload,
                 normalize=self._normalize_provider_response,
                 payload=payload,
+                retryable_errors=retryable_errors,
+                timeout_enabled=timeout_enabled,
             )
         except Exception as exc:
             self.logger.warning(
                 "email_send_failed",
-                extra={"subject": subject, "recipients": recipients_normalized, "error": str(exc), "provider_name": provider_name},
+                extra={
+                    "email_type": email_type,
+                    "recipient_count": len(recipients_normalized),
+                    "error_type": type(exc).__name__,
+                    "provider_name": provider_name,
+                },
             )
             if isinstance(exc, ValidationException):
                 raise
@@ -98,7 +109,11 @@ class EmailNotificationService:
         )
         self.logger.info(
             "email_send_completed",
-            extra={"subject": subject, "recipients": recipients_normalized, "provider": response.get("provider")},
+            extra={
+                "email_type": email_type,
+                "recipient_count": len(recipients_normalized),
+                "provider": response.get("provider"),
+            },
         )
         return response
 
@@ -421,6 +436,7 @@ class EmailNotificationService:
                 body=payload.get("body") or "",
                 html_body=payload.get("html_body"),
                 metadata=payload.get("metadata"),
+                admin_campaign_execution=bool(payload.get("admin_campaign_execution")),
             )
 
         return send_via_smtp

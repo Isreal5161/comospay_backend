@@ -128,6 +128,12 @@ def create_app() -> FastAPI:
     async def shutdown_event() -> None:
         """Clean up shared infrastructure dependencies."""
         try:
+            from app.config.mail import shutdown_admin_smtp_executor
+
+            shutdown_admin_smtp_executor()
+        except Exception:
+            logger.exception("Failed to stop the isolated Admin SMTP executor")
+        try:
             from app.jobs.virtual_account_retry_job import stop_background_retry_worker
 
             await stop_background_retry_worker(app)

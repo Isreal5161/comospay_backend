@@ -1,14 +1,35 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import smtplib
+import threading
 from email.message import EmailMessage
 from typing import Any
 
 from app.config.settings import settings
 
 logger = logging.getLogger(__name__)
+_ADMIN_SMTP_MAX_WORKERS = 4
+_ADMIN_SMTP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_ADMIN_SMTP_MAX_WORKERS,
+    thread_name_prefix="admin-smtp",
+)
+_ADMIN_SMTP_SLOTS = threading.BoundedSemaphore(_ADMIN_SMTP_MAX_WORKERS)
+
+
+def shutdown_admin_smtp_executor() -> None:
+    """Stop accepting new Admin SMTP work without waiting indefinitely on stuck threads."""
+    _ADMIN_SMTP_EXECUTOR.shutdown(wait=False, cancel_futures=False)
+
+
+class SMTPRecipientRefused(RuntimeError):
+    """Raised when the SMTP server explicitly refuses one or more recipients."""
+
+
+class SMTPWorkerCapacityError(RuntimeError):
+    """Raised when no isolated Admin SMTP worker is available to start a send."""
 
 
 class SMTPEmailProvider:
@@ -66,7 +87,16 @@ class SMTPEmailProvider:
                 smtp_client.starttls()
             if self.username and self.password:
                 smtp_client.login(self.username, self.password)
-            smtp_client.sendmail(self.from_email, recipients, message.as_string())
+            try:
+                refused_recipients = smtp_client.sendmail(
+                    self.from_email,
+                    recipients,
+                    message.as_string(),
+                )
+            except smtplib.SMTPRecipientsRefused:
+                raise SMTPRecipientRefused("SMTP provider refused one or more recipients.") from None
+            if refused_recipients:
+                raise SMTPRecipientRefused("SMTP provider refused one or more recipients.")
 
     async def send_email(
         self,
@@ -78,6 +108,7 @@ class SMTPEmailProvider:
         cc: str | list[str] | None = None,
         bcc: str | list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        admin_campaign_execution: bool = False,
     ) -> dict[str, Any]:
         recipients = [item.strip() for item in ([to] if isinstance(to, str) else to) if item and item.strip()]
         if not recipients:
@@ -96,7 +127,25 @@ class SMTPEmailProvider:
                 recipients.extend(bcc_list)
 
         try:
-            await asyncio.to_thread(self._send_message_sync, recipients=recipients, message=message)
+            if admin_campaign_execution:
+                if not _ADMIN_SMTP_SLOTS.acquire(blocking=False):
+                    raise SMTPWorkerCapacityError(
+                        "Admin email capacity is temporarily unavailable; no SMTP send was started."
+                    )
+                try:
+                    future = _ADMIN_SMTP_EXECUTOR.submit(
+                        self._send_message_sync,
+                        recipients=recipients,
+                        message=message,
+                    )
+                except Exception:
+                    _ADMIN_SMTP_SLOTS.release()
+                    raise
+                # Cancellation of the awaiting coroutine does not stop a running SMTP thread.
+                future.add_done_callback(lambda _: _ADMIN_SMTP_SLOTS.release())
+                await asyncio.wrap_future(future)
+            else:
+                await asyncio.to_thread(self._send_message_sync, recipients=recipients, message=message)
         except Exception as exc:  # pragma: no cover - defensive logging
             logger.exception("SMTP email delivery failed")
             raise RuntimeError(f"SMTP email delivery failed: {exc}") from exc
@@ -125,6 +174,7 @@ def send_email_via_smtp(
     cc: str | list[str] | None = None,
     bcc: str | list[str] | None = None,
     metadata: dict[str, Any] | None = None,
+    admin_campaign_execution: bool = False,
 ) -> dict[str, Any]:
     """Convenience wrapper for a direct SMTP send while preserving the existing mail config surface."""
     provider = SMTPEmailProvider(
@@ -148,6 +198,7 @@ def send_email_via_smtp(
                 cc=cc,
                 bcc=bcc,
                 metadata=metadata,
+                admin_campaign_execution=admin_campaign_execution,
             )
         )
 
@@ -162,6 +213,7 @@ def send_email_via_smtp(
             cc=cc,
             bcc=bcc,
             metadata=metadata,
+            admin_campaign_execution=admin_campaign_execution,
         )))
 
     import threading
@@ -172,4 +224,10 @@ def send_email_via_smtp(
     return result_container
 
 
-__all__ = ["SMTPEmailProvider", "send_email_via_smtp"]
+__all__ = [
+    "SMTPEmailProvider",
+    "SMTPRecipientRefused",
+    "SMTPWorkerCapacityError",
+    "shutdown_admin_smtp_executor",
+    "send_email_via_smtp",
+]

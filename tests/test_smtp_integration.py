@@ -46,6 +46,7 @@ async def test_smtp_provider_sends_successfully_with_tls_and_auth() -> None:
         timeout=3,
     )
     smtp_client = MagicMock()
+    smtp_client.sendmail.return_value = {}
 
     with patch("app.config.mail.smtplib.SMTP") as smtp_factory:
         smtp_factory.return_value.__enter__.return_value = smtp_client
@@ -78,7 +79,10 @@ async def test_smtp_provider_failures_are_not_reported_as_success(error: Excepti
 
 
 @pytest.mark.asyncio
-async def test_email_service_reaches_default_smtp_operation(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_email_service_reaches_default_smtp_operation(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     monkeypatch.setattr(settings, "mail_provider", "smtp")
     smtp_send = AsyncMock(return_value={"status": "sent", "message_id": "smtp-1"})
     provider_service = SimpleNamespace(execute_email=AsyncMock())
@@ -104,6 +108,7 @@ async def test_email_service_reaches_default_smtp_operation(monkeypatch: pytest.
         await operation(SimpleNamespace(name="smtp"))
         smtp_send.assert_awaited_once()
         assert "opaque" in smtp_send.call_args.kwargs["body"]
+        assert "user@example.com" not in caplog.text
 
 
 @pytest.mark.asyncio

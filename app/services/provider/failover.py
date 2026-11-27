@@ -47,6 +47,7 @@ class ProviderFailoverService:
         environment: str | None = None,
         use_cache: bool = True,
         retryable_errors: tuple[type[BaseException], ...] | None = None,
+        timeout_enabled: bool = True,
     ) -> T:
         """Execute an operation across providers in priority order with failover support."""
         if not callable(operation):
@@ -79,7 +80,14 @@ class ProviderFailoverService:
 
             try:
                 started_at = time.perf_counter()
-                result = await asyncio.wait_for(operation(provider), timeout=self.provider_timeout_seconds)
+                pending_operation = operation(provider)
+                if timeout_enabled:
+                    result = await asyncio.wait_for(
+                        pending_operation,
+                        timeout=self.provider_timeout_seconds,
+                    )
+                else:
+                    result = await pending_operation
                 elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
                 await self.health_service.record_success(provider_id=provider.id, response_time_ms=elapsed_ms)
                 self.logger.info(

@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any, Awaitable, Callable, Literal, Protocol, cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, status, status as http_status
+from fastapi import APIRouter, Header, HTTPException, Request, Response, status, status as http_status
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.admin_schema import (
@@ -113,11 +113,48 @@ class SystemSettingsRequest(BaseModel):
 class NotificationBroadcastRequest(BaseModel):
     """Request schema for admin notification broadcasts."""
 
-    message: str = Field(..., description="Broadcast message content.")
-    title: str | None = Field(default=None, description="Optional broadcast title.")
-    channel: str = Field(default="in_app", max_length=50, description="Notification channel.")
-    recipients: list[UUID] | None = Field(default=None, description="Optional recipient user identifiers.")
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(..., min_length=1, max_length=5000, description="Broadcast message content.")
+    title: str | None = Field(default=None, max_length=255, description="Optional broadcast title.")
+    notification_type: Literal["Push", "In-App", "Email", "SMS", "Broadcast"] | None = Field(
+        default=None,
+        description="Notification channel selected in the Admin interface.",
+    )
+    audience: Literal[
+        "All Users",
+        "Verified Users",
+        "Unverified Users",
+        "Inactive Users",
+        "Users with Wallet Balance",
+        "Users by Network",
+    ] | None = Field(default=None, description="Recipient audience selected in the Admin interface.")
+    preview: str | None = Field(default=None, max_length=255, description="Optional notification preview text.")
+    channel: str | None = Field(default=None, max_length=50, description="Legacy channel field.")
+    recipients: list[UUID] | None = Field(
+        default=None,
+        max_length=5000,
+        description="Optional explicit recipient user identifiers.",
+    )
     metadata: dict[str, Any] | None = Field(default=None, description="Optional broadcast metadata.")
+
+
+class NotificationRecipientReconciliationRequest(BaseModel):
+    """Request schema for evidence-backed Admin email outcome reconciliation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["uncertain", "accepted", "rejected", "failed"] = Field(
+        ...,
+        description="Provider outcome; accepted means provider acceptance, not delivery.",
+    )
+    evidence_reference: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        pattern=r"^[A-Za-z0-9._:/-]+$",
+        description="Non-secret provider log, case, or incident reference; URLs are not accepted.",
+    )
 
 
 class ReportGenerationRequest(BaseModel):
@@ -231,6 +268,7 @@ class AdminController:
         self.router.post("/api-keys", status_code=status.HTTP_201_CREATED)(self.create_api_key)
         self.router.put("/api-keys/{api_key_id}", status_code=status.HTTP_200_OK)(self.update_api_key)
         self.router.post("/api-keys/{api_key_id}/revoke", status_code=status.HTTP_200_OK)(self.revoke_api_key)
+        self.router.get("/notifications", status_code=status.HTTP_200_OK)(self.list_notification_history)
         self.router.post("/notifications/broadcast", status_code=status.HTTP_201_CREATED)(self.broadcast_notification)
         self.router.get("/statistics", status_code=status.HTTP_200_OK)(self.get_platform_statistics)
         self.router.get("/finance", status_code=status.HTTP_200_OK)(self.get_finance_report)
@@ -1204,17 +1242,90 @@ class AdminController:
             success_message="API key revoked successfully.",
         )
 
-    async def broadcast_notification(self, payload: NotificationBroadcastRequest, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:
+    async def broadcast_notification(
+        self,
+        payload: NotificationBroadcastRequest,
+        admin_id: UUID | None = None,
+        *,
+        request: Request,
+        idempotency_key: UUID = Header(..., alias="Idempotency-Key"),
+        response: Response,
+    ) -> dict[str, Any]:
         """Handle notification broadcast requests."""
         target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
-        return await self._execute(
+        result = await self._execute(
             action="broadcast_notification",
             handler=self._resolve_handler("broadcast_notification"),
             payload={
                 "admin_id": target_admin_id,
+                "idempotency_key": idempotency_key,
                 **payload.model_dump(exclude_unset=True),
             },
             success_message="Notification broadcast completed successfully.",
+        )
+        data = result.get("data")
+        if isinstance(data, dict):
+            if data.get("status") == "Processing":
+                response.status_code = status.HTTP_202_ACCEPTED
+            elif data.get("replayed"):
+                response.status_code = status.HTTP_200_OK
+        return result
+
+    async def list_notification_history(
+        self,
+        page: int = 1,
+        page_size: int = 50,
+        *,
+        request: Request,
+    ) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=None, request=request)
+        return await self._execute(
+            action="list_notification_history",
+            handler=self._resolve_handler("list_notification_history"),
+            payload={
+                "admin_id": target_admin_id,
+                "page": page,
+                "page_size": page_size,
+            },
+            success_message="Notification history retrieved successfully.",
+        )
+
+    async def get_notification_submission_status(
+        self,
+        idempotency_key: UUID,
+        *,
+        request: Request,
+    ) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=None, request=request)
+        return await self._execute(
+            action="get_notification_submission_status",
+            handler=self._resolve_handler("get_notification_submission_status"),
+            payload={
+                "admin_id": target_admin_id,
+                "idempotency_key": idempotency_key,
+            },
+            success_message="Notification submission status retrieved successfully.",
+        )
+
+    async def reconcile_notification_recipient(
+        self,
+        idempotency_key: UUID,
+        notification_id: UUID,
+        payload: NotificationRecipientReconciliationRequest,
+        *,
+        request: Request,
+    ) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=None, request=request)
+        return await self._execute(
+            action="reconcile_notification_recipient",
+            handler=self._resolve_handler("reconcile_notification_recipient"),
+            payload={
+                "admin_id": target_admin_id,
+                "idempotency_key": idempotency_key,
+                "notification_id": notification_id,
+                **payload.model_dump(),
+            },
+            success_message="Notification recipient outcome reconciled.",
         )
 
     async def get_platform_statistics(self, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:

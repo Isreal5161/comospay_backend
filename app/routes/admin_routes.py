@@ -7,7 +7,7 @@ from typing import Any, Literal
 from uuid import UUID
 import importlib
 
-from fastapi import APIRouter, Body, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Header, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.database import get_db
@@ -16,6 +16,7 @@ from app.controllers.admin_controller import (
     AdminDashboardRequest,
     FraudReviewRequest,
     NotificationBroadcastRequest,
+    NotificationRecipientReconciliationRequest,
     ProviderManagementRequest,
     ReportGenerationRequest,
     SupportTicketReplyRequest,
@@ -1166,9 +1167,61 @@ async def revoke_api_key(
 async def broadcast_notification(
     payload: NotificationBroadcastRequest,
     request: Request,
+    response: Response,
+    idempotency_key: UUID = Header(..., alias="Idempotency-Key"),
     controller: AdminController = Depends(get_admin_controller),
 ) -> dict[str, Any]:
-    return await controller.broadcast_notification(payload, request=request)
+    return await controller.broadcast_notification(
+        payload,
+        request=request,
+        idempotency_key=idempotency_key,
+        response=response,
+    )
+
+
+@router.get("/notifications", status_code=status.HTTP_200_OK)
+async def list_notification_history(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=100),
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    return await controller.list_notification_history(
+        page=page,
+        page_size=page_size,
+        request=request,
+    )
+
+
+@router.get("/notifications/submissions/{idempotency_key}", status_code=status.HTTP_200_OK)
+async def get_notification_submission_status(
+    idempotency_key: UUID,
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    return await controller.get_notification_submission_status(
+        idempotency_key,
+        request=request,
+    )
+
+
+@router.post(
+    "/notifications/submissions/{idempotency_key}/recipients/{notification_id}/reconcile",
+    status_code=status.HTTP_200_OK,
+)
+async def reconcile_notification_recipient(
+    idempotency_key: UUID,
+    notification_id: UUID,
+    payload: NotificationRecipientReconciliationRequest,
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    return await controller.reconcile_notification_recipient(
+        idempotency_key,
+        notification_id,
+        payload,
+        request=request,
+    )
 
 
 @router.get("/statistics", status_code=status.HTTP_200_OK)

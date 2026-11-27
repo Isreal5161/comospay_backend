@@ -580,7 +580,7 @@ class InAppNotificationService:
             is_archived=False,
             reference=reference,
             metadata_payload=metadata_payload,
-            sent_at=datetime.now(timezone.utc),
+            sent_at=datetime.now(timezone.utc) if channel == "in_app" else None,
             delivered_at=None,
             read_at=None,
         )

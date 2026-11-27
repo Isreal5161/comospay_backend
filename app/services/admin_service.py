@@ -276,6 +276,15 @@ class AdminService:
     async def broadcast_notification(self, **payload: Any) -> dict[str, Any]:
         return await self.notification_service.broadcast_notification(**payload)
 
+    async def list_notification_history(self, **payload: Any) -> dict[str, Any]:
+        return await self.notification_service.list_notification_history(**payload)
+
+    async def get_notification_submission_status(self, **payload: Any) -> dict[str, Any]:
+        return await self.notification_service.get_notification_submission_status(**payload)
+
+    async def reconcile_notification_recipient(self, **payload: Any) -> dict[str, Any]:
+        return await self.notification_service.reconcile_notification_recipient(**payload)
+
     async def get_platform_statistics(self, **payload: Any) -> dict[str, Any]:
         return await self.finance_service.get_platform_statistics(**payload)
 

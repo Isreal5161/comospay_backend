@@ -1,4 +1,6 @@
 from app.models.admin import Admin
+from app.models.admin_notification_recipient_claim import AdminNotificationRecipientClaim
+from app.models.admin_notification_submission import AdminNotificationSubmission
 from app.models.api_key import APIKey
 from app.models.audit_log import AuditLog
 from app.models.bank_account import BankAccount
@@ -22,6 +24,8 @@ from app.models.wallet import Wallet
 
 __all__ = [
     "Admin",
+    "AdminNotificationRecipientClaim",
+    "AdminNotificationSubmission",
     "APIKey",
     "AuditLog",
     "BankAccount",

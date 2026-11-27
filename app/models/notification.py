@@ -37,6 +37,11 @@ class Notification(Base):
     is_archived: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True, doc="Whether the notification is archived.")
     reference: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True, doc="Optional reference for the related event.")
     metadata_payload: Mapped[str | None] = mapped_column(Text, nullable=True, doc="Optional non-sensitive metadata.")
+    provider_reference: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        doc="Provider-supplied message reference, when the provider exposes one.",
+    )
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, doc="Timestamp when the message was sent.")
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, doc="Timestamp when the message was delivered.")
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, doc="Timestamp when the message was read.")

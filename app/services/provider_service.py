@@ -40,6 +40,7 @@ class ProviderService:
         environment: str | None = None,
         use_cache: bool = True,
         retryable_errors: tuple[type[BaseException], ...] | None = None,
+        timeout_enabled: bool = True,
         validate: Callable[[dict[str, Any]], None] | None = None,
         normalize: Callable[[Provider, T], dict[str, Any]] | None = None,
         payload: dict[str, Any] | None = None,
@@ -89,6 +90,7 @@ class ProviderService:
                 environment=environment,
                 use_cache=use_cache,
                 retryable_errors=retryable_errors,
+                timeout_enabled=timeout_enabled,
             )
             resolved_provider = executed_provider or provider_record
             response = normalize(result, resolved_provider) if normalize is not None else self._default_normalize(resolved_provider, result, category=category, service_type=service_type)
@@ -370,6 +372,7 @@ class ProviderService:
         environment: str | None = None,
         use_cache: bool = True,
         retryable_errors: tuple[type[BaseException], ...] | None = None,
+        timeout_enabled: bool = True,
         validate: Callable[[dict[str, Any]], None] | None = None,
         normalize: Callable[[Provider, T], dict[str, Any]] | None = None,
         payload: dict[str, Any] | None = None,
@@ -382,6 +385,7 @@ class ProviderService:
             environment=environment,
             use_cache=use_cache,
             retryable_errors=retryable_errors,
+            timeout_enabled=timeout_enabled,
             validate=validate,
             normalize=normalize,
             payload=payload,
