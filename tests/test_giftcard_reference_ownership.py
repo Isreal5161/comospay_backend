@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import inspect
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -86,3 +89,53 @@ async def test_giftcard_reference_reuse_requires_matching_owner_and_type(
             reference=existing.reference,
             provider_operation=provider_operation,
         )
+
+
+@pytest.mark.asyncio
+async def test_buy_giftcard_uses_request_amount_and_currency_without_submission() -> None:
+    user_id = uuid4()
+    wallet = SimpleNamespace(
+        id=uuid4(),
+        user_id=user_id,
+        available_balance=Decimal("1000.00"),
+        is_active=True,
+        is_frozen=False,
+        is_suspended=False,
+    )
+    @asynccontextmanager
+    async def no_transaction_session():
+        yield
+
+    repository = SimpleNamespace()
+    repository.session = SimpleNamespace(
+        in_transaction=lambda: False,
+        begin=lambda: no_transaction_session(),
+    )
+    repository.create_transaction = AsyncMock(side_effect=lambda transaction: transaction)
+    service = GiftCardTradingService(
+        wallet_service=WalletService(),
+        provider_service=SimpleNamespace(),
+        transaction_repository=repository,
+        user_repository=UserRepository(),
+        wallet_repository=WalletRepository(wallet),
+    )
+    service._ensure_user_exists = AsyncMock()
+    service._resolve_wallet = AsyncMock(return_value=wallet)
+    service._debit_wallet = AsyncMock()
+    service.process_giftcard_trade = AsyncMock(return_value={"reference": "buy-ref"})
+
+    result = await service.buy_giftcard(
+        user_id=user_id,
+        brand="amazon",
+        card_type="ecode",
+        amount=Decimal("125.50"),
+        transaction_pin="1234",
+        currency="USD",
+        provider_operation=AsyncMock(return_value={"status": "pending"}),
+    )
+
+    assert result == {"reference": "buy-ref"}
+    created_transaction = repository.create_transaction.call_args.args[0]
+    assert created_transaction.card_amount == Decimal("125.50")
+    assert created_transaction.card_currency == "USD"
+    assert "submission" not in inspect.signature(GiftCardTradingService.buy_giftcard).parameters

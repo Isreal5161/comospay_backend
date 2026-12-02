@@ -37,6 +37,7 @@ from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.kyc_repository import KYCRepository
 from app.repositories.notification_repository import NotificationRepository
 from app.repositories.platform_income_repository import PlatformIncomeRepository
+from app.repositories.catalogue_repository import CatalogueRepository
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.repositories.provider_repository import ProviderRepository
 from app.repositories.support_repository import SupportTicketRepository
@@ -97,6 +98,28 @@ from app.services.admin_service import AdminService
 from app.services.provider_acquisition_cost_service import (
     ProviderAcquisitionCostAdministrationService,
 )
+from app.services.catalogue_service import CustomerSellingPriceService
+from app.services.catalogue_sync_service import CatalogueSyncService
+from app.services.admin.catalogue import CatalogueAdministrationService
+from app.controllers.catalogue_admin_controller import CatalogueAdminController
+from app.schemas.catalogue_admin_schema import (
+    AdminPage,
+    AdminSuccessResponse,
+    CatalogueSyncRequest,
+    FamilyResponse,
+    ProductCreate,
+    ProductFamilyCreate,
+    ProductFamilyUpdate,
+    ProductResponse,
+    ProductUpdate,
+    ProviderVariantResponse,
+    ProviderVariantAvailabilityUpdate,
+    SellingPriceResponse,
+    SyncCapabilityResponse,
+    SyncRunResponse,
+    SellingPriceCreate,
+    SellingPriceRevision,
+)
 from app.services.account_state import UserAccountStateService
 from app.services.auth.password_service import PasswordService
 from app.services.auth.session_service import SessionService
@@ -119,6 +142,35 @@ async def get_provider_cost_administration_service(
 ) -> ProviderAcquisitionCostAdministrationService:
     repository = ProviderAcquisitionCostRepository(session)
     return ProviderAcquisitionCostAdministrationService(session, repository)
+
+
+async def get_catalogue_administration_service(
+    session: AsyncSession = Depends(get_db),
+) -> CatalogueAdministrationService:
+    catalogue_repository = CatalogueRepository(session)
+    audit_repository = AuditLogRepository(session)
+    selling_price_service = CustomerSellingPriceService(
+        session,
+        catalogue_repository,
+        audit_repository=audit_repository,
+    )
+    sync_service = CatalogueSyncService(
+        session,
+        repository=catalogue_repository,
+    )
+    return CatalogueAdministrationService(
+        session=session,
+        repository=catalogue_repository,
+        audit_repository=audit_repository,
+        selling_price_service=selling_price_service,
+        sync_service=sync_service,
+    )
+
+
+async def get_catalogue_admin_controller(
+    service: CatalogueAdministrationService = Depends(get_catalogue_administration_service),
+) -> CatalogueAdminController:
+    return CatalogueAdminController(service)
 
 
 def _provider_cost_admin_identity(request: Request, *, write: bool = False) -> tuple[UUID, str]:
@@ -1320,6 +1372,7 @@ async def create_provider_cost_configuration(
         result = await service.create_configuration(
             admin_id=admin_id,
             payload=payload.model_dump(mode="python"),
+            request_id=getattr(request.state, "request_id", None),
         )
     except ValueError as exc:
         _provider_cost_error(exc)
@@ -1353,6 +1406,7 @@ async def update_provider_cost_configuration(
             config_id,
             admin_id=admin_id,
             payload=payload.model_dump(mode="python", exclude_unset=True),
+            request_id=getattr(request.state, "request_id", None),
         )
     except ValueError as exc:
         _provider_cost_error(exc)
@@ -1367,7 +1421,11 @@ async def deactivate_provider_cost_configuration(
 ) -> dict[str, Any]:
     admin_id, _ = _provider_cost_admin_identity(request, write=True)
     try:
-        result = await service.deactivate_configuration(config_id, admin_id=admin_id)
+        result = await service.deactivate_configuration(
+            config_id,
+            admin_id=admin_id,
+            request_id=getattr(request.state, "request_id", None),
+        )
     except ValueError as exc:
         _provider_cost_error(exc)
     return success_response(result, "Provider acquisition-cost configuration deactivated.")
@@ -1462,6 +1520,445 @@ async def list_provider_cost_snapshots(
         "total_pages": (total + page_size - 1) // page_size,
     }
     return success_response(result, "Provider cost snapshots retrieved.")
+
+
+@router.get(
+    "/catalogue/sync/capabilities",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[list[SyncCapabilityResponse]],
+)
+async def list_catalogue_sync_capabilities(
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.sync_capabilities,
+        message="Catalogue synchronization capabilities retrieved.",
+    )
+
+
+@router.get(
+    "/catalogue/families",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[AdminPage[FamilyResponse]],
+)
+async def list_catalogue_families(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    is_active: bool | None = None,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.list_families,
+        message="Product families retrieved.",
+        page=page,
+        page_size=page_size,
+        is_active=is_active,
+    )
+
+
+@router.post(
+    "/catalogue/families",
+    status_code=status.HTTP_201_CREATED,
+    response_model=AdminSuccessResponse[FamilyResponse],
+)
+async def create_catalogue_family(
+    payload: ProductFamilyCreate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.create_family,
+        message="Product family created.",
+        status_code=status.HTTP_201_CREATED,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get(
+    "/catalogue/families/{family_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[FamilyResponse],
+)
+async def get_catalogue_family(
+    family_id: UUID,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.get_family,
+        message="Product family retrieved.",
+        family_id=family_id,
+    )
+
+
+@router.patch(
+    "/catalogue/families/{family_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[FamilyResponse],
+)
+async def update_catalogue_family(
+    family_id: UUID,
+    payload: ProductFamilyUpdate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.update_family,
+        message="Product family updated.",
+        family_id=family_id,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get(
+    "/catalogue/products",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[AdminPage[ProductResponse]],
+)
+async def list_catalogue_products(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    family_id: UUID | None = None,
+    is_active: bool | None = None,
+    currency: str | None = Query(default=None, min_length=3, max_length=3),
+    search: str | None = Query(default=None, max_length=255),
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.list_products,
+        message="Customer products retrieved.",
+        page=page,
+        page_size=page_size,
+        family_id=family_id,
+        is_active=is_active,
+        currency=currency,
+        search=search,
+    )
+
+
+@router.post(
+    "/catalogue/products",
+    status_code=status.HTTP_201_CREATED,
+    response_model=AdminSuccessResponse[ProductResponse],
+)
+async def create_catalogue_product(
+    payload: ProductCreate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.create_product,
+        message="Customer product created.",
+        status_code=status.HTTP_201_CREATED,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get(
+    "/catalogue/products/{product_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[ProductResponse],
+)
+async def get_catalogue_product(
+    product_id: UUID,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.get_product,
+        message="Customer product retrieved.",
+        product_id=product_id,
+    )
+
+
+@router.patch(
+    "/catalogue/products/{product_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[ProductResponse],
+)
+async def update_catalogue_product(
+    product_id: UUID,
+    payload: ProductUpdate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.update_product,
+        message="Customer product updated.",
+        product_id=product_id,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get(
+    "/catalogue/variants",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[AdminPage[ProviderVariantResponse]],
+)
+async def list_catalogue_variants(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    family_id: UUID | None = None,
+    product_id: UUID | None = None,
+    provider_id: UUID | None = None,
+    is_available: bool | None = None,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.list_variants,
+        message="Provider product variants retrieved.",
+        page=page,
+        page_size=page_size,
+        family_id=family_id,
+        product_id=product_id,
+        provider_id=provider_id,
+        is_available=is_available,
+    )
+
+
+@router.get(
+    "/catalogue/variants/{variant_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[ProviderVariantResponse],
+)
+async def get_catalogue_variant(
+    variant_id: UUID,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.get_variant,
+        message="Provider product variant retrieved.",
+        variant_id=variant_id,
+    )
+
+
+@router.patch(
+    "/catalogue/variants/{variant_id}/availability",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[ProviderVariantResponse],
+)
+async def update_catalogue_variant_availability(
+    variant_id: UUID,
+    payload: ProviderVariantAvailabilityUpdate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.update_variant_availability,
+        message="Provider product variant availability updated.",
+        variant_id=variant_id,
+        admin_id=admin_id,
+        is_available=payload.is_available,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post(
+    "/catalogue/sync",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[SyncRunResponse],
+)
+async def trigger_catalogue_sync(
+    payload: CatalogueSyncRequest,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    result = await controller.trigger_sync(
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+    return result
+
+
+@router.get(
+    "/catalogue/sync-runs",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[AdminPage[SyncRunResponse]],
+)
+async def list_catalogue_sync_runs(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    provider_id: UUID | None = None,
+    family_id: UUID | None = None,
+    status_filter: str | None = Query(default=None, alias="status", max_length=30),
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    if status_filter is not None:
+        status_filter = status_filter.strip().lower()
+        if status_filter not in {"running", "succeeded", "succeeded_with_errors", "failed"}:
+            raise HTTPException(status_code=422, detail="Unsupported catalogue synchronization status.")
+    return await controller.execute(
+        controller.service.list_sync_runs,
+        message="Catalogue synchronization runs retrieved.",
+        page=page,
+        page_size=page_size,
+        provider_id=provider_id,
+        family_id=family_id,
+        run_status=status_filter,
+    )
+
+
+@router.get(
+    "/catalogue/sync-runs/{run_id}",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[SyncRunResponse],
+)
+async def get_catalogue_sync_run(
+    run_id: UUID,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.get_sync_run,
+        message="Catalogue synchronization run retrieved.",
+        run_id=run_id,
+    )
+
+
+@router.get(
+    "/catalogue/prices",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[AdminPage[SellingPriceResponse]],
+)
+async def list_catalogue_prices(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    product_id: UUID | None = None,
+    family_id: UUID | None = None,
+    currency: str | None = Query(default=None, min_length=3, max_length=3),
+    effective_status: str | None = Query(default=None, max_length=20),
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    if effective_status is not None:
+        effective_status = effective_status.strip().lower()
+        if effective_status not in {"current", "upcoming", "expired", "inactive"}:
+            raise HTTPException(status_code=422, detail="Unsupported effective price status.")
+    return await controller.execute(
+        controller.service.list_prices,
+        message="Customer selling prices retrieved.",
+        page=page,
+        page_size=page_size,
+        product_id=product_id,
+        family_id=family_id,
+        currency=currency,
+        effective_status=effective_status,
+    )
+
+
+@router.get(
+    "/catalogue/products/{product_id}/prices/current",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[SellingPriceResponse],
+)
+async def get_current_catalogue_price(
+    product_id: UUID,
+    request: Request,
+    currency: str = Query(min_length=3, max_length=3),
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.current_price,
+        message="Current customer selling price retrieved.",
+        product_id=product_id,
+        currency=currency,
+    )
+
+
+@router.post(
+    "/catalogue/prices",
+    status_code=status.HTTP_201_CREATED,
+    response_model=AdminSuccessResponse[SellingPriceResponse],
+)
+async def create_catalogue_price(
+    payload: SellingPriceCreate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.create_price,
+        message="Customer selling price created.",
+        status_code=status.HTTP_201_CREATED,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post(
+    "/catalogue/prices/{price_id}/revise",
+    status_code=status.HTTP_201_CREATED,
+    response_model=AdminSuccessResponse[SellingPriceResponse],
+)
+async def revise_catalogue_price(
+    price_id: UUID,
+    payload: SellingPriceRevision,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.revise_price,
+        message="Customer selling-price revision created.",
+        status_code=status.HTTP_201_CREATED,
+        price_id=price_id,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post(
+    "/catalogue/prices/{price_id}/deactivate",
+    status_code=status.HTTP_200_OK,
+    response_model=AdminSuccessResponse[SellingPriceResponse],
+)
+async def deactivate_catalogue_price(
+    price_id: UUID,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.deactivate_price,
+        message="Customer selling price deactivated.",
+        price_id=price_id,
+        admin_id=admin_id,
+        request_id=getattr(request.state, "request_id", None),
+    )
 
 
 @router.get("/monitoring", status_code=status.HTTP_200_OK)

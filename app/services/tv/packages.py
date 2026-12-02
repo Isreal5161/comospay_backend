@@ -303,13 +303,24 @@ class TVPackageService:
         providers_response = self._normalize_provider_manager_response(
             await self.provider_manager.execute("fetch_cable_tv_providers")
         )
+        source_provider = providers_response.get("provider")
+        if not isinstance(source_provider, str) or not source_provider.strip():
+            raise ProviderException(detail="Provider manager did not identify the TV catalogue source.")
         provider_entries = self._extract_provider_entries(providers_response)
 
         if provider_name is not None:
             provider_entry = self._resolve_provider_entry(provider_entries, provider_name)
             provider_code = self._extract_provider_code(provider_entry)
             bouquets_response = self._normalize_provider_manager_response(
-                await self.provider_manager.execute("fetch_cable_tv_bouquets", provider_code=provider_code)
+                await self.provider_manager.execute(
+                    "fetch_cable_tv_bouquets",
+                    preferred_provider=source_provider,
+                    provider_code=provider_code,
+                )
+            )
+            self._ensure_same_provider(
+                source_provider,
+                bouquets_response.get("provider"),
             )
             return {
                 "provider_name": self._extract_provider_name(provider_entry) or provider_name,
@@ -323,7 +334,15 @@ class TVPackageService:
             provider_code = self._extract_provider_code(provider_entry)
             provider_display_name = self._extract_provider_name(provider_entry) or provider_code
             bouquets_response = self._normalize_provider_manager_response(
-                await self.provider_manager.execute("fetch_cable_tv_bouquets", provider_code=provider_code)
+                await self.provider_manager.execute(
+                    "fetch_cable_tv_bouquets",
+                    preferred_provider=source_provider,
+                    provider_code=provider_code,
+                )
+            )
+            self._ensure_same_provider(
+                source_provider,
+                bouquets_response.get("provider"),
             )
             for package in self._extract_packages(bouquets_response):
                 packages.append(
@@ -335,6 +354,16 @@ class TVPackageService:
                 )
 
         return {"provider_name": None, "packages": packages, "metadata": provider_metadata}
+
+    @staticmethod
+    def _ensure_same_provider(source_provider: str, bouquet_provider: Any) -> None:
+        normalized_bouquet_provider = ProviderManager.normalize_provider_name(
+            str(bouquet_provider or "")
+        )
+        if normalized_bouquet_provider != ProviderManager.normalize_provider_name(source_provider):
+            raise ProviderException(
+                detail="TV bouquets were returned by a different provider than the catalogue."
+            )
 
     def _normalize_provider_manager_response(self, result: Any) -> dict[str, Any]:
         if not isinstance(result, dict):

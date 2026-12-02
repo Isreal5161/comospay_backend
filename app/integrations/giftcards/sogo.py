@@ -57,16 +57,20 @@ class SogoGiftCardProvider(GiftCardProvider):
         # Map Sogo catalog to CosmozPay's supported_cards format
         supported_cards = []
         for card in catalog_data:
+            if not isinstance(card, dict):
+                self.logger.warning(
+                    "sogo_card_mapping_failed",
+                    extra={"error_type": "InvalidCardRecord"},
+                )
+                raise SogoProviderUnavailableError("Sogo catalog contains a malformed card record.")
             try:
-                mapped_card = self._map_catalog_card(card)
-                supported_cards.append(mapped_card)
-            except Exception as exc:
+                supported_cards.append(self._map_catalog_card(card))
+            except (TypeError, ValueError) as exc:
                 self.logger.warning(
                     "sogo_card_mapping_failed",
                     extra={"error_type": type(exc).__name__},
                 )
-                # Skip malformed cards and continue
-                continue
+                raise SogoProviderUnavailableError("Sogo catalog contains a malformed card record.") from exc
 
         self.logger.info(
             "sogo_catalog_fetched",
@@ -227,6 +231,8 @@ class SogoGiftCardProvider(GiftCardProvider):
 
     def _map_catalog_card(self, card: dict[str, Any]) -> dict[str, Any]:
         """Map a Sogo catalog card to CosmozPay's expected format."""
+        if not isinstance(card, dict):
+            raise TypeError("Sogo catalog card must be an object.")
         return {
             "name": card.get("name", ""),
             "slug": card.get("slug", ""),

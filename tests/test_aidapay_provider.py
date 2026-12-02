@@ -249,6 +249,19 @@ async def test_fetch_supported_networks_success(provider: AidaPayProvider, patch
 
 
 @pytest.mark.asyncio
+async def test_fetch_data_networks_success(provider: AidaPayProvider, patch_async_client: _FakeAsyncClient) -> None:
+    patch_async_client.queue = [
+        _FakeResponse(200, {"success": True, "data": [{"provider_name": "MTN", "provider_code": "mtn-data"}]})
+    ]
+
+    result = await provider.fetch_data_networks()
+
+    assert result["success"] is True
+    assert patch_async_client.calls[0]["method"] == "GET"
+    assert patch_async_client.calls[0]["url"].endswith("/service/data-bundle-sme")
+
+
+@pytest.mark.asyncio
 async def test_fetch_data_plans_success(provider: AidaPayProvider, patch_async_client: _FakeAsyncClient) -> None:
     patch_async_client.queue = [
         _FakeResponse(200, {"success": True, "data": [{"provider_name": "MTN", "provider_code": "mtn-data"}]}),

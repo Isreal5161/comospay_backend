@@ -60,9 +60,17 @@ class DataPlanService:
             response = self._normalize_provider_manager_response(
                 await self.provider_manager.execute(
                     "fetch_data_plans",
+                    preferred_provider=provider_name,
                     network=network,
                 )
             )
+            if provider_name and (
+                ProviderManager.normalize_provider_name(str(response.get("provider") or ""))
+                != ProviderManager.normalize_provider_name(provider_name)
+            ):
+                raise ProviderException(
+                    detail="Provider manager returned data from a different provider."
+                )
         except Exception as exc:
             self.logger.warning(
                 "data_plan_provider_error",
@@ -72,7 +80,12 @@ class DataPlanService:
 
         plans = self._extract_plans(response)
         self._validate_plans_response(plans)
-        normalized_plans = [self._normalize_plan(plan, network=network, provider_name=provider_name) for plan in plans]
+        source_provider = response.get("provider")
+        display_provider = provider_name.strip() if provider_name else source_provider
+        normalized_plans = [
+            self._normalize_plan(plan, network=network, provider_name=display_provider)
+            for plan in plans
+        ]
         await self.cache_plans(
             normalized_plans,
             network=network,
@@ -226,7 +239,7 @@ class DataPlanService:
             return None
 
     def _cache_key(self, *, network: str | None, provider_name: str | None) -> str:
-        parts = ["data:plans"]
+        parts = ["data:plans:v2"]
         if network:
             parts.append(network.lower())
         if provider_name:
@@ -242,7 +255,7 @@ class DataPlanService:
             "code": plan.get("code") or plan.get("bundle_code") or plan.get("plan_id") or plan.get("id"),
             "name": plan.get("name") or plan.get("plan_name") or plan.get("bundle_name") or plan.get("description"),
             "network": plan.get("network") or network,
-            "provider_name": plan.get("provider_name") or provider_name,
+            "provider_name": provider_name or plan.get("provider_name"),
             "price": plan.get("price") or plan.get("amount") or plan.get("cost"),
             "description": plan.get("description") or plan.get("details"),
             "validity_period": plan.get("validity_period") or plan.get("validity"),

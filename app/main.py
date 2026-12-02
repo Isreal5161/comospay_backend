@@ -163,6 +163,7 @@ def _register_routes(app: FastAPI) -> None:
         ("TV", "app.routes.tv_routes"),
         ("Education", "app.routes.education_routes"),
         ("Gift Cards", "app.routes.giftcard_routes"),
+        ("Customer Catalogue", "app.routes.customer_catalogue_routes"),
         ("Notifications", "app.routes.notification_routes"),
         ("Provider", "app.routes.provider_routes"),
         ("Admin", "app.routes.admin_routes"),

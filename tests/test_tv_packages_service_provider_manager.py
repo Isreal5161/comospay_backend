@@ -95,6 +95,7 @@ async def test_tv_package_service_executes_provider_manager_provider_and_bouquet
 
     assert provider_manager.calls[0]["operation"] == "fetch_cable_tv_providers"
     assert provider_manager.calls[1]["operation"] == "fetch_cable_tv_bouquets"
+    assert provider_manager.calls[1]["preferred_provider"] == "aidapay"
     assert provider_manager.calls[1]["provider_code"] == "DSTV"
     assert packages == [
         {
@@ -181,6 +182,31 @@ async def test_tv_package_service_cache_hit_returns_cached_packages_without_prov
 
     assert result == cached
     assert provider_manager.calls == []
+
+
+@pytest.mark.asyncio
+async def test_tv_package_service_rejects_bouquets_from_a_different_provider() -> None:
+    provider_manager = FakeProviderManager(
+        responses={
+            "fetch_cable_tv_providers": {
+                "provider": "aidapay",
+                "data": [{"provider_code": "DSTV", "provider_name": "DSTV"}],
+            },
+            "fetch_cable_tv_bouquets": {
+                "provider": "vtugate",
+                "data": [{"package_code": "dstv-premium", "package_name": "DSTV Premium"}],
+            },
+        }
+    )
+    service = TVPackageService(
+        provider_service=SimpleNamespace(),
+        provider_manager=provider_manager,
+    )
+
+    with pytest.raises(ProviderException, match="different provider"):
+        await service.get_tv_packages(provider_name="DSTV", force_refresh=True)
+
+    assert provider_manager.calls[1]["preferred_provider"] == "aidapay"
 
 
 @pytest.mark.asyncio

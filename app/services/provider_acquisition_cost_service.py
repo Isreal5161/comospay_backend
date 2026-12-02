@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
@@ -7,8 +8,10 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit_log import AuditLog
 from app.models.provider import Provider
 from app.models.provider_acquisition_cost import ProviderAcquisitionCost, ProviderCostSnapshot
+from app.repositories.audit_log_repository import AuditLogRepository
 from app.models.transaction import Transaction
 from app.repositories.provider_acquisition_cost_repository import (
     ProviderAcquisitionCostRepository,
@@ -127,9 +130,15 @@ class ProviderCostSnapshotService:
 class ProviderAcquisitionCostAdministrationService:
     """Administrative validation and lifecycle for configured provider costs."""
 
-    def __init__(self, session: AsyncSession, repository: ProviderAcquisitionCostRepository) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        repository: ProviderAcquisitionCostRepository,
+        audit_repository: AuditLogRepository | None = None,
+    ) -> None:
         self.session = session
         self.repository = repository
+        self.audit_repository = audit_repository or AuditLogRepository(session)
 
     async def list_providers(self) -> list[dict[str, Any]]:
         return [
@@ -168,7 +177,13 @@ class ProviderAcquisitionCostAdministrationService:
             raise ValueError("The provider linked to this configuration was not found.")
         return self._configuration_data(configuration, provider)
 
-    async def create_configuration(self, *, admin_id: UUID, payload: dict[str, Any]) -> dict[str, Any]:
+    async def create_configuration(
+        self,
+        *,
+        admin_id: UUID,
+        payload: dict[str, Any],
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
         async with self.session.begin():
             provider_id = payload["provider_id"]
             provider = await self.repository.get_provider(provider_id)
@@ -204,6 +219,14 @@ class ProviderAcquisitionCostAdministrationService:
                 updated_at=now,
             )
             await self.repository.create_configuration(configuration)
+            await self._write_audit(
+                admin_id=admin_id,
+                request_id=request_id,
+                action="admin.provider_cost.configuration.created",
+                description="Provider acquisition-cost configuration created.",
+                resource_id=configuration.id,
+                new_value=self._configuration_audit_data(configuration),
+            )
         return self._configuration_data(configuration, provider)
 
     async def update_configuration(
@@ -212,14 +235,16 @@ class ProviderAcquisitionCostAdministrationService:
         *,
         admin_id: UUID,
         payload: dict[str, Any],
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         async with self.session.begin():
             current = await self.repository.get_configuration(config_id, lock=True)
             if current is None:
                 raise ValueError("Provider acquisition-cost configuration was not found.")
+            previous_value = self._configuration_audit_data(current)
             effective_from = payload.get("effective_from") or datetime.now(timezone.utc)
             effective_from = self._normalize_datetime(effective_from)
-            if effective_from <= self._normalize_datetime(current.effective_from):
+            if effective_from <= self._normalize_stored_datetime(current.effective_from):
                 raise ValueError("A new configuration version must start after the current version.")
             provider_id = payload.get("provider_id", current.provider_id)
             provider = await self.repository.get_provider(provider_id)
@@ -254,7 +279,11 @@ class ProviderAcquisitionCostAdministrationService:
                 exclude_id=current.id,
             ):
                 raise ValueError("The new version overlaps another active configuration for the same scope.")
-            current_end = self._normalize_datetime(current.effective_until) if current.effective_until else None
+            current_end = (
+                self._normalize_stored_datetime(current.effective_until)
+                if current.effective_until
+                else None
+            )
             if current_end is None or effective_from < current_end:
                 current.effective_until = effective_from
                 current.is_active = False
@@ -272,17 +301,36 @@ class ProviderAcquisitionCostAdministrationService:
                 updated_at=now,
             )
             await self.repository.create_configuration(revised)
+            await self._write_audit(
+                admin_id=admin_id,
+                request_id=request_id,
+                action="admin.provider_cost.configuration.revised",
+                description="Provider acquisition-cost configuration version created.",
+                resource_id=revised.id,
+                old_value=previous_value,
+                new_value={
+                    **self._configuration_audit_data(revised),
+                    "supersedes_id": str(current.id),
+                },
+            )
         return self._configuration_data(revised, provider)
 
-    async def deactivate_configuration(self, config_id: UUID, *, admin_id: UUID) -> dict[str, Any]:
+    async def deactivate_configuration(
+        self,
+        config_id: UUID,
+        *,
+        admin_id: UUID,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
         async with self.session.begin():
             configuration = await self.repository.get_configuration(config_id, lock=True)
             if configuration is None:
                 raise ValueError("Provider acquisition-cost configuration was not found.")
+            previous_value = self._configuration_audit_data(configuration)
             now = datetime.now(timezone.utc)
-            effective_from = self._normalize_datetime(configuration.effective_from)
+            effective_from = self._normalize_stored_datetime(configuration.effective_from)
             effective_until = (
-                self._normalize_datetime(configuration.effective_until)
+                self._normalize_stored_datetime(configuration.effective_until)
                 if configuration.effective_until
                 else None
             )
@@ -292,10 +340,64 @@ class ProviderAcquisitionCostAdministrationService:
             configuration.updated_by = admin_id
             configuration.updated_at = now
             await self.repository.save_configuration(configuration)
+            await self._write_audit(
+                admin_id=admin_id,
+                request_id=request_id,
+                action="admin.provider_cost.configuration.deactivated",
+                description="Provider acquisition-cost configuration deactivated.",
+                resource_id=configuration.id,
+                old_value=previous_value,
+                new_value=self._configuration_audit_data(configuration),
+            )
             provider = await self.repository.get_provider(configuration.provider_id)
         if provider is None:
             raise ValueError("The provider linked to this configuration was not found.")
         return self._configuration_data(configuration, provider)
+
+    async def _write_audit(
+        self,
+        *,
+        admin_id: UUID,
+        request_id: str | None,
+        action: str,
+        description: str,
+        resource_id: UUID,
+        old_value: dict[str, Any] | None = None,
+        new_value: dict[str, Any] | None = None,
+    ) -> None:
+        await self.audit_repository.create_audit_log(
+            AuditLog(
+                actor_type="admin",
+                actor_id=str(admin_id),
+                action=action,
+                category="admin_provider_cost",
+                description=description,
+                resource_type="provider_acquisition_cost",
+                resource_id=str(resource_id),
+                request_id=request_id,
+                old_value=json.dumps(old_value, default=str) if old_value is not None else None,
+                new_value=json.dumps(new_value, default=str) if new_value is not None else None,
+            )
+        )
+
+    @staticmethod
+    def _configuration_audit_data(configuration: ProviderAcquisitionCost) -> dict[str, Any]:
+        return {
+            "id": str(configuration.id),
+            "provider_id": str(configuration.provider_id),
+            "service_type": configuration.service_type,
+            "network_identifier": configuration.network_identifier,
+            "product_identifier": configuration.product_identifier,
+            "currency": configuration.currency,
+            "cost_method": configuration.cost_method,
+            "cost_value": str(configuration.cost_value),
+            "is_active": configuration.is_active,
+            "effective_from": configuration.effective_from.isoformat(),
+            "effective_until": configuration.effective_until.isoformat() if configuration.effective_until else None,
+            "evidence_note": configuration.evidence_note,
+            "created_by": str(configuration.created_by),
+            "updated_by": str(configuration.updated_by),
+        }
 
     async def list_history(self, config_id: UUID, *, page: int = 1, page_size: int = 20) -> dict[str, Any]:
         current = await self.repository.get_configuration(config_id)
@@ -446,6 +548,12 @@ class ProviderAcquisitionCostAdministrationService:
     def _normalize_datetime(value: datetime) -> datetime:
         if value.tzinfo is None:
             raise ValueError("Effective dates must include a timezone.")
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def _normalize_stored_datetime(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
 
     @staticmethod

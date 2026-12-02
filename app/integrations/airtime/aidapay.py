@@ -152,6 +152,9 @@ class AidaPayProvider(VTUProvider):
 	async def fetch_supported_networks(self) -> dict[str, Any]:
 		return await self._request("GET", "/service/airtime-topup")
 
+	async def fetch_data_networks(self) -> dict[str, Any]:
+		return await self._request("GET", "/service/data-bundle-sme")
+
 	async def fetch_data_plans(self, *, network: str) -> dict[str, Any]:
 		provider_code = await self._resolve_provider_code(service_slug="data-bundle-sme", value=network)
 		return await self._request("GET", f"/packages/{quote(provider_code, safe='')}")

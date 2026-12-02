@@ -4,6 +4,14 @@ from app.models.admin_notification_submission import AdminNotificationSubmission
 from app.models.api_key import APIKey
 from app.models.audit_log import AuditLog
 from app.models.bank_account import BankAccount
+from app.models.catalogue import (
+    CatalogSyncRun,
+    CustomerQuote,
+    CustomerProduct,
+    CustomerSellingPrice,
+    ProductFamily,
+    ProviderProductVariant,
+)
 from app.models.device import Device
 from app.models.fraud_investigation import FraudInvestigation, FraudInvestigationEvent
 from app.models.kyc import KYC
@@ -29,6 +37,12 @@ __all__ = [
     "APIKey",
     "AuditLog",
     "BankAccount",
+    "CatalogSyncRun",
+    "CustomerQuote",
+    "CustomerProduct",
+    "CustomerSellingPrice",
+    "ProductFamily",
+    "ProviderProductVariant",
     "Device",
     "FraudInvestigation",
     "FraudInvestigationEvent",

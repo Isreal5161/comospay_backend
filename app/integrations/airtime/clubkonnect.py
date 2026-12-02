@@ -86,7 +86,13 @@ class ClubConnectProvider(VTUProvider):
 		return payload
 
 	async def fetch_data_plans(self, *, network: str) -> dict[str, Any]:
-		payload = await self._request(path="APIDatabundlePlansV2.asp", params=self._user_params())
+		normalized_network = network.strip()
+		if not normalized_network:
+			raise ProviderUnavailableError("ClubConnect MobileNetwork is required for data-plan discovery.")
+		payload = await self._request(
+			path="APIDatabundlePlansV2.asp",
+			params={**self._user_params(), "MobileNetwork": normalized_network},
+		)
 		return payload
 
 	async def fetch_electricity_providers(self) -> dict[str, Any]:
@@ -110,7 +116,13 @@ class ClubConnectProvider(VTUProvider):
 		return payload
 
 	async def fetch_cable_tv_bouquets(self, *, provider_code: str) -> dict[str, Any]:
-		payload = await self._request(path="APICableTVPackagesV2.asp", params=self._user_params())
+		normalized_provider_code = provider_code.strip()
+		if not normalized_provider_code:
+			raise ProviderUnavailableError("ClubConnect CableTV is required for bouquet discovery.")
+		payload = await self._request(
+			path="APICableTVPackagesV2.asp",
+			params={**self._user_params(), "CableTV": normalized_provider_code},
+		)
 		return payload
 
 	async def verify_cable_tv(self, *, smart_card_number: str, provider_code: str, phone: str) -> dict[str, Any]:
@@ -140,6 +152,8 @@ class ClubConnectProvider(VTUProvider):
 		quantity: int,
 		product_code: str,
 	) -> dict[str, Any]:
+		if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity != 1:
+			raise ProviderUnavailableError("ClubConnect education pin purchase currently supports quantity=1 only.")
 		callback_url = self._require_callback_url()
 		service_key = str(service_id).strip().lower()
 		endpoint = self._EDUCATION_PURCHASE_ENDPOINTS.get(service_key)

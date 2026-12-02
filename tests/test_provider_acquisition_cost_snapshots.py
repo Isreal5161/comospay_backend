@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
 from app.models import Admin, Provider, ProviderAcquisitionCost, ProviderCostSnapshot, Transaction, User, Wallet
+from app.models.audit_log import AuditLog
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.services.provider_acquisition_cost_service import (
     ProviderAcquisitionCostAdministrationService,
@@ -502,3 +503,154 @@ async def test_database_snapshot_is_persisted_once_and_remains_unchanged_after_r
         assert awaiting["total"] == 1
         assert awaiting["items"][0]["source_class"] == "ADMIN_CONFIGURED"
         assert "not verified" in awaiting["items"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_cost_configuration_lifecycle_persists_transactional_audit_records(cost_database) -> None:
+    async with cost_database() as session:
+        admin = Admin(email="cost-audit-admin@example.test", role="admin", status="active")
+        provider = Provider(
+            name="AidaPay",
+            code="aidapay",
+            category="airtime",
+            status="active",
+            is_active=True,
+        )
+        session.add_all([admin, provider])
+        await session.flush()
+        await session.commit()
+        service = ProviderAcquisitionCostAdministrationService(
+            session,
+            ProviderAcquisitionCostRepository(session),
+        )
+        now = datetime.now(timezone.utc)
+        payload = {
+            "provider_id": provider.id,
+            "service_type": "airtime",
+            "network_identifier": "MTN",
+            "product_identifier": None,
+            "currency": "NGN",
+            "cost_method": "fixed_amount",
+            "cost_value": Decimal("70.00"),
+            "effective_from": now - timedelta(days=2),
+            "effective_until": None,
+            "evidence_note": "Admin estimate for test coverage.",
+        }
+
+        created = await service.create_configuration(
+            admin_id=admin.id,
+            payload=payload,
+            request_id="cost-create",
+        )
+        revised = await service.update_configuration(
+            UUID(created["id"]),
+            admin_id=admin.id,
+            payload={
+                "effective_from": now - timedelta(days=1),
+                "cost_value": Decimal("75.00"),
+            },
+            request_id="cost-revise",
+        )
+        deactivated = await service.deactivate_configuration(
+            UUID(revised["id"]),
+            admin_id=admin.id,
+            request_id="cost-deactivate",
+        )
+
+        logs = list((await session.scalars(select(AuditLog).order_by(AuditLog.action))).all())
+        assert [log.action for log in logs] == [
+            "admin.provider_cost.configuration.created",
+            "admin.provider_cost.configuration.deactivated",
+            "admin.provider_cost.configuration.revised",
+        ]
+        assert all(log.actor_id == str(admin.id) for log in logs)
+        assert all(log.resource_type == "provider_acquisition_cost" for log in logs)
+        assert all(log.request_id for log in logs)
+        assert json.loads(logs[0].new_value)["cost_value"] == "70.0000"
+        assert json.loads(logs[1].old_value)["is_active"] is True
+        assert json.loads(logs[1].new_value)["is_active"] is False
+        assert json.loads(logs[2].old_value)["cost_value"] == "70.0000"
+        assert json.loads(logs[2].new_value)["cost_value"] == "75.0000"
+        assert deactivated["is_active"] is False
+
+
+@pytest.mark.asyncio
+async def test_failed_cost_configuration_mutation_leaves_no_audit_record(cost_database) -> None:
+    async with cost_database() as session:
+        admin = Admin(email="cost-audit-failure-admin@example.test", role="admin", status="active")
+        provider = Provider(
+            name="AidaPay",
+            code="aidapay",
+            category="airtime",
+            status="active",
+            is_active=True,
+        )
+        session.add_all([admin, provider])
+        await session.flush()
+        await session.commit()
+        service = ProviderAcquisitionCostAdministrationService(
+            session,
+            ProviderAcquisitionCostRepository(session),
+        )
+        payload = {
+            "provider_id": provider.id,
+            "service_type": "airtime",
+            "network_identifier": "MTN",
+            "product_identifier": None,
+            "currency": "NGN",
+            "cost_method": "fixed_amount",
+            "cost_value": Decimal("70.00"),
+            "effective_from": datetime.now(timezone.utc) - timedelta(days=1),
+            "effective_until": None,
+            "evidence_note": "Admin estimate for test coverage.",
+        }
+        await service.create_configuration(admin_id=admin.id, payload=payload)
+
+        with pytest.raises(ValueError, match="overlaps"):
+            await service.create_configuration(admin_id=admin.id, payload=payload)
+
+        assert await session.scalar(select(func.count()).select_from(AuditLog)) == 1
+        assert await session.scalar(select(func.count()).select_from(ProviderAcquisitionCost)) == 1
+
+
+@pytest.mark.asyncio
+async def test_cost_configuration_rolls_back_when_audit_persistence_fails(cost_database, monkeypatch) -> None:
+    async with cost_database() as session:
+        admin = Admin(email="cost-audit-rollback-admin@example.test", role="admin", status="active")
+        provider = Provider(
+            name="AidaPay",
+            code="aidapay",
+            category="airtime",
+            status="active",
+            is_active=True,
+        )
+        session.add_all([admin, provider])
+        await session.commit()
+        service = ProviderAcquisitionCostAdministrationService(
+            session,
+            ProviderAcquisitionCostRepository(session),
+        )
+
+        async def fail_audit_write(_audit_log):
+            raise RuntimeError("audit persistence failed")
+
+        monkeypatch.setattr(service.audit_repository, "create_audit_log", fail_audit_write)
+        with pytest.raises(RuntimeError, match="audit persistence failed"):
+            await service.create_configuration(
+                admin_id=admin.id,
+                payload={
+                    "provider_id": provider.id,
+                    "service_type": "airtime",
+                    "network_identifier": "MTN",
+                    "product_identifier": None,
+                    "currency": "NGN",
+                    "cost_method": "fixed_amount",
+                    "cost_value": Decimal("70.00"),
+                    "effective_from": datetime.now(timezone.utc) - timedelta(days=1),
+                    "effective_until": None,
+                    "evidence_note": "Admin estimate for rollback coverage.",
+                },
+            )
+
+        assert await session.scalar(select(func.count()).select_from(ProviderAcquisitionCost)) == 0
+        assert await session.scalar(select(func.count()).select_from(AuditLog)) == 0

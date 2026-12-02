@@ -95,6 +95,12 @@ Examples
 
 Services coordinate everything.
 
+### Provider catalogue synchronization
+
+`CatalogueSyncService.sync_provider_catalogue()` synchronizes one provider and product family per run and requires a matching `Provider` database record. It records outcomes in `CatalogSyncRun`, keeps provider-reported catalogue values in variant metadata, and does not create acquisition-cost records or change admin-controlled customer selling prices. Provider/package mappings are reconciled by stable provider package identifier when display or product attributes change. Previously available variants are marked unavailable only after a complete, non-empty inventory succeeds for the exact synchronization scope; failed or partial runs preserve them. Sogo sell-rate metadata is filtered by card type; country and subtype scope is only claimed when present in the provider response. This is currently a service-level operation; no HTTP route or scheduler is added.
+
+Current synchronization support is intentionally limited to AidaPay airtime, data, electricity, and TV packages; VTUGate airtime, data, and electricity; and Sogo gift-card catalogues and sell rates. ClubConnect catalogue synchronization is deferred until its response contract is verified, VTUGate TV bouquets remain unimplemented, and VTU.ng remains excluded until its adapter is implemented.
+
 ---
 
 ## repositories/

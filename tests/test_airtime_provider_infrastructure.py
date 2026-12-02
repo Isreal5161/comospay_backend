@@ -177,6 +177,39 @@ async def test_provider_manager_stops_after_first_success_in_priority_order() ->
 
 
 @pytest.mark.asyncio
+async def test_provider_manager_pins_preferred_provider_without_failing_over() -> None:
+    registry = ProviderRegistry()
+    call_order: list[str] = []
+
+    async def unavailable(provider_name: str, **kwargs):
+        call_order.append(provider_name)
+        raise ProviderUnavailableError("unavailable")
+
+    async def successful(provider_name: str, **kwargs):
+        call_order.append(provider_name)
+        return {"status": "ok"}
+
+    _register_stub_provider(registry, name="aidapay", priority=10, action=lambda **kwargs: successful("aidapay", **kwargs))
+    _register_stub_provider(registry, name="clubconnect", priority=20, action=lambda **kwargs: unavailable("clubconnect", **kwargs))
+    manager = ProviderManager(registry=registry)
+
+    with pytest.raises(NoProviderAvailableError):
+        await manager.execute("buy_airtime", preferred_provider="ClubKonnect")
+
+    assert call_order == ["clubconnect"]
+
+
+@pytest.mark.asyncio
+async def test_provider_manager_rejects_disabled_preferred_provider() -> None:
+    registry = ProviderRegistry()
+    _register_stub_provider(registry, name="aidapay", priority=10, action=None)
+    manager = ProviderManager(registry=registry)
+
+    with pytest.raises(NoProviderAvailableError, match="not enabled"):
+        await manager.execute("buy_airtime", preferred_provider="vtugate")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error_factory",
     [ProviderUnavailableError, ProviderTemporaryFailure],

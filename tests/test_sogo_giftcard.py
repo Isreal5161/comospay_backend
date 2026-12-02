@@ -462,6 +462,15 @@ class TestSogoProviderGetSupportedCards:
         assert cards == []
 
     @pytest.mark.asyncio
+    async def test_get_supported_cards_rejects_malformed_card_record(
+        self, sogo_provider_with_key: SogoGiftCardProvider, mock_httpx_client: FakeAsyncClient
+    ) -> None:
+        mock_httpx_client.queue.append(FakeAsyncClientResponse(200, {"data": ["invalid-card-record"]}))
+
+        with pytest.raises(SogoProviderUnavailableError, match="malformed card record"):
+            await sogo_provider_with_key.get_supported_cards()
+
+    @pytest.mark.asyncio
     async def test_get_supported_cards_malformed_response(
         self, sogo_provider_with_key: SogoGiftCardProvider, mock_httpx_client: FakeAsyncClient
     ) -> None:

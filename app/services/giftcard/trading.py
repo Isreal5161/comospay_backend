@@ -114,8 +114,8 @@ class GiftCardTradingService:
                 currency=currency,
                 charges=Decimal("0"),
                 total_amount=amount_value,
-                card_amount=submission.card_amount if submission is not None else amount_value,
-                card_currency=submission.card_currency if submission is not None else currency,
+                card_amount=amount_value,
+                card_currency=currency,
                 status="pending",
                 provider_name=provider_name,
                 description=description or f"Gift card purchase for {brand} {card_type}",
@@ -136,6 +136,7 @@ class GiftCardTradingService:
             provider_operation=provider_operation,
             provider_name=provider_name,
             metadata_payload=metadata_payload,
+            submission=None,
         )
 
     async def sell_giftcard(

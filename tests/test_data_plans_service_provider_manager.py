@@ -107,7 +107,8 @@ async def test_data_plan_service_executes_provider_manager_fetch_data_plans() ->
             "currency": "NGN",
         },
     ]
-    assert json.loads(redis_client.store["data:plans:mtn:aidapay"]) == plans
+    assert provider_manager.calls[0]["preferred_provider"] == "AidaPay"
+    assert json.loads(redis_client.store["data:plans:v2:mtn:aidapay"]) == plans
 
 
 @pytest.mark.asyncio
@@ -135,7 +136,30 @@ async def test_data_plan_service_provider_failure_preserves_cache_behavior(error
 
     cached_again = await service.get_data_plans(network="MTN")
     assert cached_again == cached_plans
-    assert redis_client.store["data:plans:mtn"]
+    assert redis_client.store["data:plans:v2:mtn"]
+
+
+@pytest.mark.asyncio
+async def test_data_plan_service_rejects_response_from_a_different_provider() -> None:
+    provider_manager = FakeProviderManager(
+        response={
+            "provider": "aidapay",
+            "data": {"plans": [{"id": "mtn-1gb", "name": "MTN 1GB"}]},
+        }
+    )
+    service = DataPlanService(
+        provider_service=SimpleNamespace(),
+        provider_manager=provider_manager,
+    )
+
+    with pytest.raises(ProviderException, match="different provider"):
+        await service.get_data_plans(
+            network="MTN",
+            provider_name="ClubKonnect",
+            force_refresh=True,
+        )
+
+    assert provider_manager.calls[0]["preferred_provider"] == "ClubKonnect"
 
 
 def test_data_plan_service_does_not_import_concrete_providers() -> None:
