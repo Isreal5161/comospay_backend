@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
+from app.integrations.airtime.exceptions import NoProviderAvailableError
 from app.models import Admin, CatalogSyncRun, CustomerProduct, CustomerSellingPrice, ProductFamily, Provider
 from app.models.audit_log import AuditLog
 from app.models.provider_acquisition_cost import ProviderAcquisitionCost, ProviderCostSnapshot
@@ -216,11 +217,23 @@ async def test_catalogue_admin_sync_capabilities_and_price_overlap(catalogue_adm
         item for item in capabilities
         if item["provider_code"] == "aidapay" and item["family_code"] == "data"
     )
+    sogo_gift_cards = next(
+        item for item in capabilities
+        if item["provider_code"] == "sogo" and item["family_code"] == "gift_cards"
+    )
+    sogo_data = next(
+        item for item in capabilities
+        if item["provider_code"] == "sogo" and item["family_code"] == "data"
+    )
     clubconnect = next(
         item for item in capabilities
         if item["provider_code"] == "clubconnect" and item["family_code"] == "data"
     )
     assert aidapay_data["supported"] is True
+    assert sogo_gift_cards["supported"] is True
+    assert sogo_gift_cards["implementation_status"] == "verified implementation"
+    assert sogo_gift_cards["live_api_verified"] is False
+    assert sogo_data["supported"] is False
     assert clubconnect["supported"] is False
 
     now = datetime.now(timezone.utc)
@@ -369,6 +382,7 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
     catalogue_admin_session,
     catalogue_admin_service,
     monkeypatch,
+    caplog,
 ):
     admin = await _seed_admin(catalogue_admin_session)
     auditor = Admin(
@@ -436,8 +450,11 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
     class RouteProviderManager:
         def __init__(self):
             self.records = [{"provider_name": "MTN", "provider_code": "mtn"}]
+            self.failure: Exception | None = None
 
         async def execute(self, operation, *, preferred_provider=None, **kwargs):
+            if self.failure is not None:
+                raise self.failure
             assert operation == "fetch_supported_networks"
             return {
                 "provider": preferred_provider,
@@ -515,6 +532,11 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
             "/admin/catalogue/sync-runs",
             headers={"Authorization": "Bearer admin-token"},
         )
+        unconfigured_provider_sync = await client.post(
+            "/admin/catalogue/sync",
+            headers={"Authorization": "Bearer admin-token"},
+            json={"provider_code": "VTUGate", "family_code": "airtime"},
+        )
         prices = await client.get(
             "/admin/catalogue/prices",
             headers={"Authorization": "Bearer admin-token"},
@@ -554,6 +576,13 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
             headers={"Authorization": "Bearer admin-token"},
             json={"provider_code": "aidapay", "family_code": "airtime"},
         )
+        provider_manager.failure = NoProviderAvailableError("api_key=provider-secret-must-not-leak")
+        credential_failure = await client.post(
+            "/admin/catalogue/sync",
+            headers={"Authorization": "Bearer admin-token"},
+            json={"provider_code": "aidapay", "family_code": "airtime"},
+        )
+        provider_manager.failure = None
         unsupported_sync = await client.post(
             "/admin/catalogue/sync",
             headers={"Authorization": "Bearer admin-token"},
@@ -632,6 +661,15 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
     assert partial_sync.json()["data"]["status"] == "succeeded_with_errors"
     assert failed_sync.status_code == 200
     assert failed_sync.json()["data"]["status"] == "failed"
+    assert failed_sync.json()["message"].startswith("Catalogue synchronization failed")
+    assert unconfigured_provider_sync.status_code == 200
+    assert unconfigured_provider_sync.json()["data"]["status"] == "failed"
+    assert unconfigured_provider_sync.json()["data"]["provider_code"] == "vtugate"
+    assert unconfigured_provider_sync.json()["data"]["provider_name"] == "VTUGate"
+    assert unconfigured_provider_sync.json()["data"]["error_summary"] == "configured provider record was not found"
+    assert credential_failure.status_code == 200
+    assert "provider-secret-must-not-leak" not in credential_failure.text
+    assert "provider-secret-must-not-leak" not in caplog.text
     assert unsupported_sync.status_code == 422
     assert overlapping_sync.status_code == 409
     assert missing.status_code == 404

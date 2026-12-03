@@ -18,6 +18,7 @@ from app.models.catalogue import (
     ProviderProductVariant,
 )
 from app.models.provider import Provider
+from app.utils.provider_identifiers import normalize_provider_identifier
 
 
 class CatalogueRepository:
@@ -551,21 +552,23 @@ class CatalogueRepository:
         )
 
     async def get_provider_by_code_or_name(self, identifiers: set[str]) -> Provider | None:
-        normalized = {value.strip().casefold() for value in identifiers if value.strip()}
+        normalized = {
+            normalize_provider_identifier(value)
+            for value in identifiers
+            if value.strip()
+        }
         if not normalized:
             return None
-        result = await self.session.execute(
-            select(Provider).where(
-                or_(
-                    func.lower(Provider.code).in_(normalized),
-                    func.lower(Provider.name).in_(normalized),
-                )
-            )
-        )
-        providers = result.scalars().all()
-        if len(providers) > 1:
+        result = await self.session.execute(select(Provider.id, Provider.code, Provider.name))
+        matches = [
+            provider_id
+            for provider_id, code, name in result.all()
+            if normalize_provider_identifier(code) in normalized
+            or normalize_provider_identifier(name) in normalized
+        ]
+        if len(matches) > 1:
             raise ValueError("Provider identifier resolves to more than one database provider.")
-        return providers[0] if providers else None
+        return await self.session.get(Provider, matches[0]) if matches else None
 
     async def list_variants_for_provider_family(
         self,

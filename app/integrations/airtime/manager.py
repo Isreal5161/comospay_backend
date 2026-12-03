@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from app.integrations.airtime.exceptions import (
@@ -9,6 +8,7 @@ from app.integrations.airtime.exceptions import (
     ProviderUnavailableError,
 )
 from app.integrations.airtime.registry import ProviderRegistry, build_vtu_provider_registry
+from app.utils.provider_identifiers import normalize_provider_identifier
 
 
 class ProviderManager:
@@ -68,7 +68,4 @@ class ProviderManager:
 
     @staticmethod
     def normalize_provider_name(name: str) -> str:
-        normalized = re.sub(r"[^a-z0-9]", "", name.casefold())
-        if normalized == "clubkonnect":
-            return "clubconnect"
-        return normalized
+        return normalize_provider_identifier(name)

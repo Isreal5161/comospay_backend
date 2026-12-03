@@ -269,8 +269,14 @@ class AidaPayProvider(VTUProvider):
 		if isinstance(payload, dict):
 			message = payload.get("message")
 			if isinstance(message, str) and message.strip():
-				return message.strip()
+				return self._redact_credentials(message.strip())
 		return fallback
+
+	def _redact_credentials(self, message: str) -> str:
+		for credential in (self._api_key, self._account_pin):
+			if credential:
+				message = message.replace(credential, "[REDACTED]")
+		return message
 
 	def _require_account_pin(self) -> str:
 		if not self._account_pin:

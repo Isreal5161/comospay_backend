@@ -86,4 +86,10 @@ class CatalogueAdminController:
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Provider catalogue synchronization failed. Inspect the synchronization history.",
             ) from exc
-        return success_response(result, "Catalogue synchronization completed.")
+        if result.get("status") == "failed":
+            message = "Catalogue synchronization failed; review the provider and error summary."
+        elif result.get("status") == "succeeded_with_errors":
+            message = "Catalogue synchronization completed with errors; review the error summary."
+        else:
+            message = "Catalogue synchronization completed."
+        return success_response(result, message)

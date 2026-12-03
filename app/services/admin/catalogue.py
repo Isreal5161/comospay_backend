@@ -597,8 +597,8 @@ class CatalogueAdministrationService:
         return {
             "id": run.id,
             "provider_id": run.provider_id,
-            "provider_code": provider.code if provider else None,
-            "provider_name": provider.name if provider else None,
+            "provider_code": provider.code if provider else run.provider_code_snapshot,
+            "provider_name": provider.name if provider else run.provider_name_snapshot,
             "product_family_id": run.product_family_id,
             "product_family_code": family.code if family else None,
             "product_family_name": family.name if family else None,

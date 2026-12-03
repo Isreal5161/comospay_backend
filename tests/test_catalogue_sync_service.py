@@ -168,6 +168,78 @@ async def add_provider(session, code: str, name: str) -> Provider:
     return provider
 
 
+@pytest.mark.parametrize(
+    ("code", "name", "requested_identifier"),
+    [
+        ("Aida Pay", "Aida Pay", "aidapay"),
+        ("vtu_gate", "VTU Gate", "VTUGate"),
+        ("clubkonnect", "ClubKonnect", "clubconnect"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_provider_lookup_normalizes_codes_names_and_legacy_aliases(
+    session,
+    code: str,
+    name: str,
+    requested_identifier: str,
+) -> None:
+    provider = Provider(code=code, name=name, category="VTU", is_active=True)
+    session.add(provider)
+    await session.commit()
+
+    resolved = await CatalogueRepository(session).get_provider_by_code_or_name({requested_identifier})
+
+    assert resolved is not None
+    assert resolved.id == provider.id
+
+
+@pytest.mark.asyncio
+async def test_missing_provider_configuration_keeps_identity_and_retry_succeeds(session) -> None:
+    manager = FakeProviderManager({
+        "fetch_supported_networks": {
+            "success": True,
+            "data": [{"provider_name": "MTN", "provider_code": "mtn-airtime"}],
+        },
+    })
+    service = CatalogueSyncService(session, provider_manager=manager)
+
+    failed = await service.sync_provider_catalogue("AidaPay", family_code="airtime")
+
+    assert failed.status == "failed"
+    assert failed.provider_id is None
+    assert failed.provider_code_snapshot == "aidapay"
+    assert failed.provider_name_snapshot == "AidaPay"
+    assert failed.error_summary == "configured provider record was not found"
+    assert manager.calls == []
+
+    provider = await add_provider(session, "aida_pay", "Aida Pay")
+    retried = await service.sync_provider_catalogue("AidaPay", family_code="airtime")
+
+    assert retried.status == "succeeded", retried.error_summary
+    assert retried.provider_id == provider.id
+    assert manager.calls == [
+        {"operation": "fetch_supported_networks", "preferred_provider": "aidapay"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_provider_error_summary_does_not_expose_credentials(session) -> None:
+    secret_marker = "provider-secret-must-not-leak"
+    await add_provider(session, "aidapay", "AidaPay")
+    manager = FakeProviderManager({
+        "fetch_supported_networks": NoProviderAvailableError(f"api_key={secret_marker}"),
+    })
+
+    run = await CatalogueSyncService(session, provider_manager=manager).sync_provider_catalogue(
+        "aidapay",
+        family_code="airtime",
+    )
+
+    assert run.status == "failed"
+    assert "No enabled provider instance" in run.error_summary
+    assert secret_marker not in run.error_summary
+
+
 @pytest.mark.asyncio
 async def test_data_catalogue_sync_is_idempotent_and_preserves_admin_prices(session) -> None:
     await add_provider(session, "aidapay", "AidaPay")
@@ -361,6 +433,10 @@ async def test_complete_scoped_data_sync_only_marks_missing_network_variants_una
     assert old_mtn.is_available is False
     assert new_mtn.is_available is True
     assert airtel.is_available is True
+    assert manager.calls[-2:] == [
+        {"operation": "fetch_data_networks", "preferred_provider": "aidapay"},
+        {"operation": "fetch_data_plans", "preferred_provider": "aidapay", "network": "MTN"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -539,6 +615,10 @@ async def test_aidapay_airtime_and_electricity_catalogues_are_normalized(session
     assert airtime_run.status == "succeeded", airtime_run.error_summary
     assert electricity_run.status == "succeeded", electricity_run.error_summary
     assert await session.scalar(select(func.count()).select_from(ProviderProductVariant)) == 2
+    assert manager.calls == [
+        {"operation": "fetch_supported_networks", "preferred_provider": "aidapay"},
+        {"operation": "fetch_electricity_providers", "preferred_provider": "aidapay"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -582,6 +662,12 @@ async def test_vtugate_airtime_data_and_electricity_catalogues_are_normalized(se
         "succeeded",
     ]
     assert await session.scalar(select(func.count()).select_from(ProviderProductVariant)) == 3
+    assert manager.calls == [
+        {"operation": "fetch_services", "preferred_provider": "vtugate", "service_type": "airtime"},
+        {"operation": "fetch_services", "preferred_provider": "vtugate", "service_type": "data"},
+        {"operation": "fetch_data_plans", "preferred_provider": "vtugate", "network": "201"},
+        {"operation": "fetch_electricity_providers", "preferred_provider": "vtugate"},
+    ]
 
 
 @pytest.mark.asyncio
@@ -591,7 +677,7 @@ async def test_clubconnect_catalogue_sync_is_deferred_until_response_contract_is
     service = CatalogueSyncService(session, provider_manager=manager)
 
     run = await service.sync_provider_catalogue(
-        "clubconnect",
+        "ClubKonnect",
         family_code="data",
         network="MTN",
     )

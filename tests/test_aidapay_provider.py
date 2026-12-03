@@ -389,6 +389,28 @@ async def test_authentication_failure_raises_unavailable(provider: AidaPayProvid
 
 
 @pytest.mark.asyncio
+async def test_auth_failure_redacts_provider_credentials_from_logs(
+    provider: AidaPayProvider,
+    patch_async_client: _FakeAsyncClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    patch_async_client.queue = [
+        _FakeResponse(
+            401,
+            {"success": False, "message": "Rejected token and PIN: token 1234"},
+        )
+    ]
+
+    with pytest.raises(ProviderUnavailableError) as exc_info:
+        await provider.check_balance()
+
+    assert "token" not in caplog.text
+    assert "1234" not in caplog.text
+    assert "token" not in str(exc_info.value)
+    assert "1234" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
 async def test_invalid_response_raises_unavailable(provider: AidaPayProvider, patch_async_client: _FakeAsyncClient) -> None:
     patch_async_client.queue = [_FakeResponse(200, json_error=True)]
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -23,6 +22,7 @@ from app.models.catalogue import (
     ProviderProductVariant,
 )
 from app.repositories.catalogue_repository import CatalogueRepository
+from app.utils.provider_identifiers import normalize_provider_identifier, provider_display_name
 
 
 class CatalogueSyncError(Exception):
@@ -181,11 +181,8 @@ class CatalogueSyncService:
         if network is not None and (not network.strip() or family_key != "data"):
             raise ValueError("A network filter is valid only for a named data network.")
 
-        provider_identifiers = {provider_key}
-        if provider_key == "clubconnect":
-            provider_identifiers.add("clubkonnect")
         async with self.session.begin():
-            provider = await self.repository.get_provider_by_code_or_name(provider_identifiers)
+            provider = await self.repository.get_provider_by_code_or_name({provider_key})
             family = await self.repository.get_family_by_code(family_key)
             if family is None:
                 family = ProductFamily(
@@ -211,6 +208,8 @@ class CatalogueSyncService:
 
             run = CatalogSyncRun(
                 provider_id=provider.id if provider is not None else None,
+                provider_code_snapshot=provider.code if provider is not None else provider_key,
+                provider_name_snapshot=provider.name if provider is not None else provider_display_name(provider_key),
                 product_family_id=family.id,
                 trigger_source=trigger_source.strip(),
                 initiated_by=initiated_by,
@@ -1073,6 +1072,13 @@ class CatalogueSyncService:
     def _safe_error(operation: str, error: Exception) -> str:
         if isinstance(error, CatalogueSyncError):
             detail = str(error)
+        elif isinstance(error, NoProviderAvailableError):
+            detail = (
+                "No enabled provider instance is available; verify its API key, base URL, "
+                "and support for the requested catalogue operation."
+            )
+        elif isinstance(error, SogoProviderUnavailableError):
+            detail = "Sogo is unavailable; verify its configured credentials and provider service status."
         else:
             detail = type(error).__name__
         return f"{operation}: {detail}"
@@ -1091,9 +1097,4 @@ class CatalogueSyncService:
 
     @staticmethod
     def _normalize_provider(provider_name: str) -> str:
-        normalized = re.sub(r"[^a-z0-9]", "", provider_name.casefold())
-        if normalized == "clubkonnect":
-            return "clubconnect"
-        if normalized == "vtung":
-            return "vtung"
-        return normalized
+        return normalize_provider_identifier(provider_name)

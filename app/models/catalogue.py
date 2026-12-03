@@ -241,6 +241,8 @@ class CatalogSyncRun(Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4, index=True)
     provider_id: Mapped[UUID | None] = mapped_column(ForeignKey("providers.id"), nullable=True, index=True)
+    provider_code_snapshot: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    provider_name_snapshot: Mapped[str | None] = mapped_column(String(255), nullable=True)
     product_family_id: Mapped[UUID | None] = mapped_column(ForeignKey("product_families.id"), nullable=True, index=True)
     trigger_source: Mapped[str] = mapped_column(String(50), nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
