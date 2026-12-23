@@ -25,6 +25,8 @@ class ProviderBase(BaseModel):
 class ProviderCreate(ProviderBase):
     """Schema for creating a new provider configuration."""
 
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
     name: str = Field(..., min_length=3, max_length=255, description="Provider name.")
     code: str = Field(..., min_length=2, max_length=100, description="Provider code.")
     category: str = Field(..., max_length=100, description="Provider category.")

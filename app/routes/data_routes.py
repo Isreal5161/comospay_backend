@@ -20,6 +20,7 @@ from app.controllers.data_controller import (
     DataStatusRequest,
 )
 from app.repositories.ledger_repository import LedgerRepository
+from app.repositories.catalogue_repository import CatalogueRepository
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.repositories.provider_repository import ProviderRepository
 from app.repositories.system_settings_repository import SystemSettingsRepository
@@ -33,6 +34,7 @@ from app.services.data.reconciliation import DataReconciliationService
 from app.services.data.validation import DataValidationService
 from app.services.provider_acquisition_cost_service import ProviderCostSnapshotService
 from app.services.data_service import DataService
+from app.services.catalogue_purchase_service import CataloguePurchaseService
 from app.services.ledger_service import LedgerService
 from app.services.provider.failover import ProviderFailoverService
 from app.services.provider.health import ProviderHealthService
@@ -95,6 +97,7 @@ async def get_data_service(session: AsyncSession = Depends(get_db)) -> DataServi
         user_repository=user_repository,
         ledger_service=ledger_service,
         cost_snapshot_service=cost_snapshot_service,
+        catalogue_purchase_service=CataloguePurchaseService(CatalogueRepository(session)),
     )
     validation_service = DataValidationService(wallet_service=wallet_service)
     pricing_service = DataPricingService(

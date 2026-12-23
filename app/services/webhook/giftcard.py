@@ -32,15 +32,20 @@ class GiftCardWebhookService:
         self._require_giftcard_service()
         normalized_provider = self._normalize_provider_name(provider_name)
         await self._require_active_provider(normalized_provider)
-        reference = await self._resolve_transaction_reference(
+        if normalized_provider != "sogo":
+            reference = await self._resolve_transaction_reference(
+                provider_name=normalized_provider,
+                payload=payload,
+            )
+            if not reference:
+                raise ValidationException("Gift card webhook transaction reference is required.")
+            return await self.giftcard_service.reconcile_transaction(
+                reference=reference,
+                provider_name=normalized_provider,
+            )
+        return await self.giftcard_service.process_webhook(
             provider_name=normalized_provider,
             payload=payload,
-        )
-        if not reference:
-            raise ValidationException("Gift card webhook transaction reference is required.")
-        return await self.giftcard_service.reconcile_transaction(
-            reference=reference,
-            provider_name=normalized_provider,
         )
 
     async def process_cardtonic_callback(self, *, payload: dict[str, Any]) -> dict[str, Any]:
@@ -81,9 +86,7 @@ class GiftCardWebhookService:
             provider_name=provider_name,
             provider_reference=provider_reference,
         )
-        if transaction is None:
-            return ""
-        return transaction.reference
+        return transaction.reference if transaction is not None else ""
 
     def _reference(self, payload: dict[str, Any]) -> str:
         return str(
@@ -96,13 +99,14 @@ class GiftCardWebhookService:
         )
 
     def _provider_reference(self, payload: dict[str, Any]) -> str:
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
         return str(
             payload.get("provider_reference")
             or payload.get("provider_ref")
             or payload.get("transaction_id")
             or payload.get("transaction_ref")
-            or payload.get("data", {}).get("provider_reference")
-            or payload.get("data", {}).get("provider_ref")
+            or data.get("provider_reference")
+            or data.get("provider_ref")
             or ""
         )
 

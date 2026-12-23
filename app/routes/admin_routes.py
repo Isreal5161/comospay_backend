@@ -67,6 +67,7 @@ from app.schemas.provider_acquisition_cost_schema import (
     ProviderAcquisitionCostCreate,
     ProviderAcquisitionCostUpdate,
 )
+from app.schemas.provider_schema import ProviderCreate
 from app.services.notification_service import build_notification_service
 from app.utils.logger import get_logger
 from app.utils.response import success_response
@@ -105,6 +106,8 @@ from app.controllers.catalogue_admin_controller import CatalogueAdminController
 from app.schemas.catalogue_admin_schema import (
     AdminPage,
     AdminSuccessResponse,
+    CatalogueDiscoveryMappingRequest,
+    CatalogueDiscoveryRejectRequest,
     CatalogueSyncRequest,
     FamilyResponse,
     ProductCreate,
@@ -119,6 +122,7 @@ from app.schemas.catalogue_admin_schema import (
     SyncRunResponse,
     SellingPriceCreate,
     SellingPriceRevision,
+    ProviderProductCostObservationCreate,
 )
 from app.services.account_state import UserAccountStateService
 from app.services.auth.password_service import PasswordService
@@ -1150,6 +1154,29 @@ async def list_providers(
     return await controller.list_providers(request=request)
 
 
+@router.get("/providers/setup", status_code=status.HTTP_200_OK)
+async def list_provider_setup(
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request)
+    return await controller.list_provider_setup(admin_id=admin_id, request=request)
+
+
+@router.post("/providers", status_code=status.HTTP_201_CREATED)
+async def create_provider_identity(
+    payload: ProviderCreate,
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.create_provider_identity(
+        payload,
+        admin_id=admin_id,
+        request=request,
+    )
+
+
 @router.post("/providers/{provider_id}/configure", status_code=status.HTTP_200_OK)
 async def configure_provider(
     provider_id: str,
@@ -1774,6 +1801,128 @@ async def update_catalogue_variant_availability(
         variant_id=variant_id,
         admin_id=admin_id,
         is_available=payload.is_available,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get("/catalogue/discoveries", status_code=status.HTTP_200_OK)
+async def list_catalogue_discoveries(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status", max_length=30),
+    provider_id: UUID | None = None,
+    family_id: UUID | None = None,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    if status_filter is not None:
+        status_filter = status_filter.strip().lower()
+        if status_filter not in {"awaiting_review", "mapped", "rejected"}:
+            raise HTTPException(status_code=422, detail="Unsupported provider discovery status.")
+    return await controller.execute(
+        controller.service.list_discoveries,
+        message="Provider product discoveries retrieved.",
+        page=page,
+        page_size=page_size,
+        status=status_filter,
+        provider_id=provider_id,
+        family_id=family_id,
+    )
+
+
+@router.post("/catalogue/discoveries/{discovery_id}/map", status_code=status.HTTP_200_OK)
+async def map_catalogue_discovery(
+    discovery_id: UUID,
+    payload: CatalogueDiscoveryMappingRequest,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.map_discovery,
+        message="Provider discovery mapped to a customer product.",
+        discovery_id=discovery_id,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post("/catalogue/discoveries/{discovery_id}/reject", status_code=status.HTTP_200_OK)
+async def reject_catalogue_discovery(
+    discovery_id: UUID,
+    payload: CatalogueDiscoveryRejectRequest,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.reject_discovery,
+        message="Provider discovery rejected and any mapping disabled.",
+        discovery_id=discovery_id,
+        admin_id=admin_id,
+        payload=payload,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get(
+    "/catalogue/products/{product_id}/provider-comparison",
+    status_code=status.HTTP_200_OK,
+)
+async def get_provider_product_comparison(
+    product_id: UUID,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.provider_product_comparison,
+        message="Provider product cost comparison retrieved.",
+        product_id=product_id,
+    )
+
+
+@router.get(
+    "/catalogue/products/{product_id}/provider-cost-observations",
+    status_code=status.HTTP_200_OK,
+)
+async def list_provider_product_cost_observations(
+    product_id: UUID,
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    return await controller.execute(
+        controller.service.list_provider_product_cost_history,
+        message="Provider product cost observation history retrieved.",
+        product_id=product_id,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/catalogue/products/{product_id}/provider-cost-observations",
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_provider_product_cost_observation(
+    product_id: UUID,
+    payload: ProviderProductCostObservationCreate,
+    request: Request,
+    controller: CatalogueAdminController = Depends(get_catalogue_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.execute(
+        controller.service.create_provider_product_cost_observation,
+        message="Admin-configured provider cost estimate recorded.",
+        status_code=status.HTTP_201_CREATED,
+        product_id=product_id,
+        admin_id=admin_id,
+        payload=payload,
         request_id=getattr(request.state, "request_id", None),
     )
 

@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.electricity_service import ElectricityService
 from app.utils.exceptions import AppException, AuthorizationException
@@ -16,18 +16,14 @@ from app.utils.response import success_response
 
 class ElectricityPurchaseRequest(BaseModel):
     """Request schema for electricity purchase requests."""
+    model_config = ConfigDict(extra="forbid")
 
-    user_id: UUID = Field(..., description="Identifier of the user making the purchase.")
     meter_number: str = Field(..., description="Electricity meter number.")
-    disco: str = Field(..., description="Distribution company code or name.")
-    amount: Decimal = Field(..., gt=0, description="Electricity bill amount to purchase.")
+    quote_reference: str = Field(..., min_length=1, max_length=64, description="Customer catalogue quote to redeem.")
     transaction_pin: str = Field(..., min_length=4, description="Transaction PIN used to authorize the purchase.")
-    meter_type: str | None = Field(default=None, description="Optional meter type such as prepaid or postpaid.")
     customer_name: str | None = Field(default=None, description="Optional customer name.")
     wallet_id: UUID | None = Field(default=None, description="Optional wallet identifier.")
-    currency: str = Field(default="NGN", min_length=3, max_length=3, description="Currency code.")
     description: str | None = Field(default=None, description="Optional purchase description.")
-    provider_name: str | None = Field(default=None, description="Optional provider name.")
     metadata_payload: str | None = Field(default=None, description="Optional metadata payload.")
 
 
@@ -105,24 +101,18 @@ class ElectricityController:
         authenticated_user_id = self._get_authenticated_user_id(request)
         if authenticated_user_id is None:
             raise AuthorizationException("Authentication required.")
-        if payload.user_id != authenticated_user_id:
-            raise AuthorizationException("Cannot purchase electricity bill for another user.")
         
         return await self._execute(
             action="purchase_electricity",
             handler=self.electricity_service.purchase_electricity,
             payload={
-                "user_id": payload.user_id,
+                "user_id": authenticated_user_id,
                 "meter_number": payload.meter_number,
-                "disco": payload.disco,
-                "amount": payload.amount,
+                "quote_reference": payload.quote_reference,
                 "transaction_pin": payload.transaction_pin,
-                "meter_type": payload.meter_type,
                 "customer_name": payload.customer_name,
                 "wallet_id": payload.wallet_id,
-                "currency": payload.currency,
                 "description": payload.description,
-                "provider_name": payload.provider_name,
                 "metadata_payload": payload.metadata_payload,
             },
             success_message="Electricity purchase initiated successfully.",

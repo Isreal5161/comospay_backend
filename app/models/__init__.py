@@ -5,11 +5,14 @@ from app.models.api_key import APIKey
 from app.models.audit_log import AuditLog
 from app.models.bank_account import BankAccount
 from app.models.catalogue import (
+    CatalogueMappingEvent,
     CatalogSyncRun,
     CustomerQuote,
     CustomerProduct,
     CustomerSellingPrice,
     ProductFamily,
+    ProviderProductCostObservation,
+    ProviderProductDiscovery,
     ProviderProductVariant,
 )
 from app.models.device import Device
@@ -37,11 +40,14 @@ __all__ = [
     "APIKey",
     "AuditLog",
     "BankAccount",
+    "CatalogueMappingEvent",
     "CatalogSyncRun",
     "CustomerQuote",
     "CustomerProduct",
     "CustomerSellingPrice",
     "ProductFamily",
+    "ProviderProductCostObservation",
+    "ProviderProductDiscovery",
     "ProviderProductVariant",
     "Device",
     "FraudInvestigation",

@@ -10,13 +10,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.database.base import Base
 from app.models.admin import Admin
@@ -33,12 +37,11 @@ from app.services.catalogue_service import CustomerSellingPriceService
 
 
 SCHEMA = "cosmozpay_phase1_test"
-EXPECTED_REVISION = "scal015_catalogue_pricing_trigger_revision_fix"
+EXPECTED_REVISION = "scal019_quote_purchase_consumption"
 TEST_PROJECT_REF = "dqptbbwbrrtfkjjhqbug"
 EXECUTION_ACK_ENV = "COSMOZPAY_PHASE1_PRIVATE_SCHEMA_EXECUTE"
 EXECUTION_ACK_VALUE = "I_APPROVE_TEMP_SCHEMA_CREATE_AND_DROP"
 EXPECTATION_PREFIX = "COSMOZPAY_PHASE1_EXPECTED_"
-BACKEND_ROOT = Path(__file__).resolve().parents[2]
 MIGRATION_FILE = (
     BACKEND_ROOT
     / "migrations"
@@ -61,12 +64,48 @@ class HarnessSafetyError(RuntimeError):
     pass
 
 
+class HarnessDiagnosticError(HarnessSafetyError):
+    def __init__(
+        self,
+        diagnostic: str,
+        failure_type: str | None = None,
+    ) -> None:
+        self.diagnostic = diagnostic
+        self.failure_type = failure_type or (
+            f"{type(self).__module__}.{type(self).__qualname__}"
+        )
+        super().__init__(diagnostic)
+
+
+class HarnessStageError(HarnessSafetyError):
+    def __init__(self, stage: str, error: Exception):
+        self.stage = stage
+        if isinstance(error, HarnessDiagnosticError):
+            self.failure_type = error.failure_type
+            self.diagnostic = error.diagnostic
+        else:
+            self.failure_type = f"{type(error).__module__}.{type(error).__qualname__}"
+            self.diagnostic = None
+        detail = f" {self.diagnostic}" if self.diagnostic else ""
+        super().__init__(f"{stage} failed ({self.failure_type}).{detail}")
+
+
+async def _run_preflight_step(
+    stage: str,
+    operation: Callable[[], Awaitable[Any]],
+) -> Any:
+    try:
+        return await operation()
+    except Exception as exc:
+        raise HarnessStageError(stage, exc) from exc
+
+
 @dataclass(frozen=True)
 class TargetIdentity:
     configured_host: str
     configured_port: int
     database: str
-    configured_user: str
+    server_role: str
     server_address: str
     server_port: int
     server_version: str
@@ -79,8 +118,8 @@ class TargetExpectation:
     configured_host: str
     configured_port: int
     database: str
-    configured_user: str
-    server_address: str
+    url_username: str
+    server_role: str
     server_port: int
     server_version_num: int
     alembic_revision: str
@@ -90,6 +129,7 @@ class TargetExpectation:
 class PublicSnapshot:
     table_counts: tuple[tuple[str, int], ...]
     trigger_definition: str
+    trigger_enabled: str
     function_source: str
     alembic_revision: str
 
@@ -177,8 +217,8 @@ def load_expectation(environment: dict[str, str] | None = None) -> TargetExpecta
         "DATABASE_HOST",
         "DATABASE_PORT",
         "DATABASE_NAME",
-        "DATABASE_USER",
-        "SERVER_ADDRESS",
+        "URL_USERNAME",
+        "SERVER_ROLE",
         "SERVER_PORT",
         "SERVER_VERSION_NUM",
     )
@@ -194,8 +234,8 @@ def load_expectation(environment: dict[str, str] | None = None) -> TargetExpecta
             configured_host=env[f"{EXPECTATION_PREFIX}DATABASE_HOST"].strip().lower(),
             configured_port=int(env[f"{EXPECTATION_PREFIX}DATABASE_PORT"]),
             database=env[f"{EXPECTATION_PREFIX}DATABASE_NAME"].strip(),
-            configured_user=env[f"{EXPECTATION_PREFIX}DATABASE_USER"].strip(),
-            server_address=env[f"{EXPECTATION_PREFIX}SERVER_ADDRESS"].strip(),
+            url_username=env[f"{EXPECTATION_PREFIX}URL_USERNAME"].strip(),
+            server_role=env[f"{EXPECTATION_PREFIX}SERVER_ROLE"].strip(),
             server_port=int(env[f"{EXPECTATION_PREFIX}SERVER_PORT"]),
             server_version_num=int(env[f"{EXPECTATION_PREFIX}SERVER_VERSION_NUM"]),
             alembic_revision=expected_revision,
@@ -228,27 +268,28 @@ def validate_target(
         expected.configured_host,
         expected.configured_port,
         expected.database,
-        expected.configured_user,
+        expected.url_username,
     )
     if actual_url_target != expected_url_target:
-        raise HarnessSafetyError("Application database URL does not match the approved target.")
+        raise HarnessSafetyError(
+            "Configured TEST_DATABASE_URL does not match the approved target."
+        )
+
+    if not identity.server_address or identity.server_port <= 0:
+        raise HarnessSafetyError(
+            "Connected PostgreSQL did not report a concrete server address and port."
+        )
 
     actual_server_target = (
-        identity.configured_host.lower(),
-        identity.configured_port,
         identity.database,
-        identity.configured_user,
-        identity.server_address,
+        identity.server_role,
         identity.server_port,
         identity.server_version_num,
         identity.alembic_revision,
     )
     expected_server_target = (
-        expected.configured_host,
-        expected.configured_port,
         expected.database,
-        expected.configured_user,
-        expected.server_address,
+        expected.server_role,
         expected.server_port,
         expected.server_version_num,
         expected.alembic_revision,
@@ -298,12 +339,92 @@ def _trigger_source_body() -> str:
         flags=re.IGNORECASE | re.DOTALL,
     )
     if match is None:
-        raise HarnessSafetyError("Could not extract the deployed trigger body from scal015.")
+        raise HarnessDiagnosticError(
+            "Could not extract the expected pricing-trigger function from migration scal015."
+        )
     return match.group(1).strip()
 
 
 def _normalize_sql(source: str) -> str:
     return re.sub(r"\s+", " ", source).strip().rstrip(";")
+
+
+def _validate_public_trigger_definition(definition: str) -> None:
+    if not isinstance(definition, str) or not definition.strip():
+        raise HarnessDiagnosticError(
+            "Public pricing trigger definition is empty or unavailable."
+        )
+    normalized = _normalize_sql(definition).replace('"', "").lower()
+    match = re.fullmatch(
+        r"create trigger (?P<name>\S+) "
+        r"(?P<timing>before|after|instead of) "
+        r"(?P<events>.+?) "
+        r"on (?P<table>\S+) "
+        r"for each row execute function (?P<function>[\w.]+)\(\)",
+        normalized,
+    )
+    if match is None:
+        raise HarnessDiagnosticError(
+            "Public pricing trigger definition is not a recognizable row-level trigger."
+        )
+
+    if match.group("name") != "trg_customer_selling_prices_guard":
+        raise HarnessDiagnosticError(
+            "Public pricing trigger has an unexpected trigger name."
+        )
+    if match.group("timing") != "before":
+        raise HarnessDiagnosticError(
+            "Public pricing trigger must run before row changes."
+        )
+    if match.group("table") not in {
+        "customer_selling_prices",
+        "public.customer_selling_prices",
+    }:
+        raise HarnessDiagnosticError(
+            "Public pricing trigger is attached to an unexpected table."
+        )
+    if match.group("function") not in {
+        "enforce_customer_selling_price_guard",
+        "public.enforce_customer_selling_price_guard",
+    }:
+        raise HarnessDiagnosticError(
+            "Public pricing trigger calls an unexpected function."
+        )
+
+    events = re.fullmatch(
+        r"insert or update of (?P<columns>.+)",
+        match.group("events"),
+    )
+    if events is None:
+        raise HarnessDiagnosticError(
+            "Public pricing trigger must cover INSERT and column-specific UPDATE events."
+        )
+    expected_columns = {
+        "product_id",
+        "currency",
+        "revision",
+        "effective_from",
+        "effective_until",
+        "is_active",
+    }
+    actual_columns = {
+        column.strip() for column in events.group("columns").split(",")
+    }
+    if actual_columns != expected_columns:
+        raise HarnessDiagnosticError(
+            "Public pricing trigger UPDATE columns do not match the expected pricing guard."
+        )
+
+
+async def _run_public_snapshot_query(label: str, operation: Callable[[], Awaitable[Any]]) -> Any:
+    try:
+        return await operation()
+    except Exception as exc:
+        failure_type = f"{type(exc).__module__}.{type(exc).__qualname__}"
+        raise HarnessDiagnosticError(
+            f"Unable to read {label} during the public-state snapshot.",
+            failure_type=failure_type,
+        ) from exc
 
 
 async def _read_target_identity(connection, url: URL) -> TargetIdentity:
@@ -330,7 +451,7 @@ async def _read_target_identity(connection, url: URL) -> TargetIdentity:
         configured_host=(url.host or "").lower(),
         configured_port=url.port or 5432,
         database=row[0],
-        configured_user=row[1],
+        server_role=row[1],
         server_address=row[2],
         server_port=row[3],
         server_version=row[4],
@@ -351,57 +472,127 @@ async def _public_snapshot(connection) -> PublicSnapshot:
     )
     counts: list[tuple[str, int]] = []
     for table_name in table_names:
-        count = (
-            await connection.execute(
-                text(f'SELECT count(*) FROM public."{table_name}"')
-            )
-        ).scalar_one()
+        async def read_table_count():
+            return (
+                await connection.execute(
+                    text(f'SELECT count(*) FROM public."{table_name}"')
+                )
+            ).scalar_one()
+
+        count = await _run_public_snapshot_query(
+            f"public.{table_name} row count",
+            read_table_count,
+        )
         counts.append((table_name, int(count)))
 
-    function_row = (
-        await connection.execute(
-            text(
-                """
-                SELECT p.prosrc
-                FROM pg_catalog.pg_proc AS p
-                JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
-                WHERE n.nspname = 'public'
-                  AND p.proname = 'enforce_customer_selling_price_guard'
-                  AND p.pronargs = 0
-                """
+    async def read_function():
+        return (
+            await connection.execute(
+                text(
+                    """
+                    SELECT p.prosrc
+                    FROM pg_catalog.pg_proc AS p
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'public'
+                      AND p.proname = 'enforce_customer_selling_price_guard'
+                      AND p.pronargs = 0
+                    """
+                )
             )
+        ).one_or_none()
+
+    function_row = await _run_public_snapshot_query(
+        "public pricing-trigger function definition",
+        read_function,
+    )
+    if function_row is None:
+        raise HarnessDiagnosticError(
+            "Public pricing-trigger function enforce_customer_selling_price_guard() was not found."
         )
-    ).one_or_none()
-    trigger_row = (
-        await connection.execute(
-            text(
-                """
-                SELECT pg_catalog.pg_get_triggerdef(t.oid, true)
-                FROM pg_catalog.pg_trigger AS t
-                JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
-                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-                WHERE n.nspname = 'public'
-                  AND c.relname = 'customer_selling_prices'
-                  AND t.tgname = 'trg_customer_selling_prices_guard'
-                  AND NOT t.tgisinternal
-                """
+    if not isinstance(function_row[0], str) or not function_row[0].strip():
+        raise HarnessDiagnosticError(
+            "Public pricing-trigger function body is empty or unavailable."
+        )
+
+    async def read_trigger():
+        return (
+            await connection.execute(
+                text(
+                    """
+                    SELECT pg_catalog.pg_get_triggerdef(t.oid, true),
+                           t.tgenabled
+                    FROM pg_catalog.pg_trigger AS t
+                    JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public'
+                      AND c.relname = 'customer_selling_prices'
+                      AND t.tgname = 'trg_customer_selling_prices_guard'
+                      AND NOT t.tgisinternal
+                    """
+                )
             )
+        ).one_or_none()
+
+    trigger_row = await _run_public_snapshot_query(
+        "public customer_selling_prices guard trigger",
+        read_trigger,
+    )
+    if trigger_row is None:
+        raise HarnessDiagnosticError(
+            "Public trigger trg_customer_selling_prices_guard was not found on customer_selling_prices."
         )
-    ).one_or_none()
-    revision = (
-        await connection.execute(
-            text("SELECT version_num FROM public.alembic_version")
+    trigger_enabled = trigger_row[1]
+    if isinstance(trigger_enabled, bytes):
+        try:
+            trigger_enabled = trigger_enabled.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise HarnessDiagnosticError(
+                "Public pricing trigger has an invalid enabled status."
+            ) from exc
+    if isinstance(trigger_enabled, str):
+        trigger_enabled = trigger_enabled.strip().upper()
+    else:
+        trigger_enabled = ""
+    if trigger_enabled not in {"O", "A"}:
+        raise HarnessDiagnosticError(
+            "Public pricing trigger is not enabled for ordinary sessions."
         )
-    ).scalar_one()
-    if function_row is None or trigger_row is None:
-        raise HarnessSafetyError("Expected deployed public pricing trigger/function was not found.")
-    if _normalize_sql(function_row[0]) != _normalize_sql(_trigger_source_body()):
-        raise HarnessSafetyError(
-            "Deployed public pricing function does not match the scal015 migration source."
+    _validate_public_trigger_definition(trigger_row[0])
+
+    try:
+        expected_function = _normalize_sql(_trigger_source_body())
+    except HarnessDiagnosticError:
+        raise
+    except Exception as exc:
+        failure_type = f"{type(exc).__module__}.{type(exc).__qualname__}"
+        raise HarnessDiagnosticError(
+            "Unable to load the expected pricing-trigger function from migration scal015.",
+            failure_type=failure_type,
+        ) from exc
+    if _normalize_sql(function_row[0]) != expected_function:
+        raise HarnessDiagnosticError(
+            "Deployed public pricing-trigger function body differs from migration scal015."
+        )
+
+    async def read_revision():
+        return (
+            await connection.execute(
+                text("SELECT version_num FROM public.alembic_version")
+            )
+        ).scalar_one()
+
+    revision = await _run_public_snapshot_query(
+        "public Alembic revision",
+        read_revision,
+    )
+    if revision != EXPECTED_REVISION:
+        raise HarnessDiagnosticError(
+            "Alembic revision changed or differs from the required revision during the public-state snapshot."
         )
     return PublicSnapshot(
         table_counts=tuple(counts),
         trigger_definition=trigger_row[0],
+        trigger_enabled=trigger_enabled,
         function_source=function_row[0],
         alembic_revision=revision,
     )
@@ -412,31 +603,66 @@ async def _read_only_preflight(
     url: URL,
     expected: TargetExpectation | None,
 ) -> tuple[TargetIdentity, PublicSnapshot]:
-    async with engine.connect() as connection:
+    async def acquire_connection():
+        connection = engine.connect()
+        await connection.start()
+        return connection
+
+    connection = await _run_preflight_step(
+        "connection acquisition",
+        acquire_connection,
+    )
+    try:
         async with connection.begin():
-            await connection.exec_driver_sql("SET TRANSACTION READ ONLY")
-            identity = await _read_target_identity(connection, url)
+            await _run_preflight_step(
+                "read-only transaction setup",
+                lambda: connection.exec_driver_sql("SET TRANSACTION READ ONLY"),
+            )
+            identity = await _run_preflight_step(
+                "database identity, version, and revision query",
+                lambda: _read_target_identity(connection, url),
+            )
             if expected is not None:
-                validate_target(url, identity, expected)
-            snapshot = await _public_snapshot(connection)
-            schema_exists = (
-                await connection.execute(
+                async def validate_identity():
+                    validate_target(url, identity, expected)
+
+                await _run_preflight_step(
+                    "target identity validation",
+                    validate_identity,
+                )
+            snapshot = await _run_preflight_step(
+                "public-state snapshot and pricing function/trigger verification",
+                lambda: _public_snapshot(connection),
+            )
+
+            async def check_private_schema_absent():
+                result = await connection.execute(
                     text("SELECT to_regnamespace(:schema_name) IS NOT NULL"),
                     {"schema_name": SCHEMA},
                 )
-            ).scalar_one()
+                return result.scalar_one()
+
+            schema_exists = await _run_preflight_step(
+                "private-schema absence check",
+                check_private_schema_absent,
+            )
             if schema_exists:
-                raise HarnessSafetyError(
-                    f"Refusing to use pre-existing schema {SCHEMA}; it will not be dropped."
+                raise HarnessStageError(
+                    "private-schema absence check",
+                    HarnessSafetyError(
+                        f"Refusing to use pre-existing schema {SCHEMA}; it will not be dropped."
+                    ),
                 )
             return identity, snapshot
+    finally:
+        await connection.close()
 
 
 def _print_identity(identity: TargetIdentity) -> None:
     print(f"Configured test PostgreSQL host: {identity.configured_host}")
     print(f"Configured port: {identity.configured_port}")
     print(f"Database: {identity.database}")
-    print(f"Role: {identity.configured_user}")
+    print(f"Role: {identity.server_role}")
     print(f"Server address: {identity.server_address}")
     print(f"Server port: {identity.server_port}")
     print(f"Server version: {identity.server_version}")
@@ -536,26 +762,48 @@ async def _seed_private_records(
 ) -> tuple[UUID, UUID, tuple[UUID, ...]]:
     schema = _quote_schema()
     admin_id, provider_id, family_id = uuid4(), uuid4(), uuid4()
+    created_at = datetime.now(timezone.utc)
 
     async with session_factory() as session:
         await session.execute(
             text(
                 f"""
-                INSERT INTO {schema}.admins (id, email, username)
-                VALUES (:id, :email, :username)
+                INSERT INTO {schema}.admins (
+                    id, email, username, role, status, is_active, is_super_admin,
+                    mfa_enabled, failed_login_attempts, created_at, updated_at
+                )
+                VALUES (
+                    :id, :email, :username, :role, :status, :is_active,
+                    :is_super_admin, :mfa_enabled, :failed_login_attempts,
+                    :created_at, :updated_at
+                )
                 """
             ),
             {
                 "id": admin_id,
                 "email": f"phase1-{admin_id.hex}@example.test",
                 "username": f"phase1-{admin_id.hex[:16]}",
+                "role": "admin",
+                "status": "active",
+                "is_active": True,
+                "is_super_admin": False,
+                "mfa_enabled": False,
+                "failed_login_attempts": 0,
+                "created_at": created_at,
+                "updated_at": created_at,
             },
         )
         await session.execute(
             text(
                 f"""
-                INSERT INTO {schema}.providers (id, code, name, category)
-                VALUES (:id, :code, :name, :category)
+                INSERT INTO {schema}.providers (
+                    id, code, name, category, status, is_active, environment,
+                    priority, created_at, updated_at
+                )
+                VALUES (
+                    :id, :code, :name, :category, :status, :is_active,
+                    :environment, :priority, :created_at, :updated_at
+                )
                 """
             ),
             {
@@ -563,19 +811,34 @@ async def _seed_private_records(
                 "code": f"PH1-{provider_id.hex[:16]}",
                 "name": f"Phase1 {provider_id.hex[:16]}",
                 "category": "phase1-test",
+                "status": "active",
+                "is_active": True,
+                "environment": "test",
+                "priority": 0,
+                "created_at": created_at,
+                "updated_at": created_at,
             },
         )
         await session.execute(
             text(
                 f"""
-                INSERT INTO {schema}.product_families (id, code, name)
-                VALUES (:id, :code, :name)
+                INSERT INTO {schema}.product_families (
+                    id, code, name, is_active, sort_order, created_at, updated_at
+                )
+                VALUES (
+                    :id, :code, :name, :is_active, :sort_order, :created_at,
+                    :updated_at
+                )
                 """
             ),
             {
                 "id": family_id,
                 "code": f"PH1-{family_id.hex[:16]}",
                 "name": "Phase 1 private test family",
+                "is_active": True,
+                "sort_order": 0,
+                "created_at": created_at,
+                "updated_at": created_at,
             },
         )
         for product_id in product_ids:
@@ -701,7 +964,7 @@ async def _run_overlapping_service_test(session_factory, admin_id, product_id) -
 
 async def _run_adjacent_period_test(session_factory, admin_id, product_id) -> None:
     start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=60)
-    await _service_create(
+    first = await _service_create(
         session_factory,
         admin_id=admin_id,
         product_id=product_id,
@@ -728,6 +991,7 @@ async def _run_update_and_direct_trigger_test(
 ) -> None:
     schema = _quote_schema()
     start = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=90)
+    created_at = datetime.now(timezone.utc)
     first = await _service_create(
         session_factory,
         admin_id=admin_id,
@@ -771,10 +1035,11 @@ async def _run_update_and_direct_trigger_test(
                     INSERT INTO {schema}.customer_selling_prices
                     (id, product_id, currency, pricing_method, fixed_amount,
                      effective_from, effective_until, is_active, revision,
-                     created_by, updated_by)
+                     created_by, updated_by, created_at, updated_at)
                     VALUES
                     (:id, :product_id, 'NGN', 'fixed_amount', 700,
-                     :start, :end, true, 3, :admin, :admin)
+                     :start, :end, true, 3, :admin, :admin,
+                     :created_at, :updated_at)
                     """
                 ),
                 {
@@ -783,6 +1048,8 @@ async def _run_update_and_direct_trigger_test(
                     "start": start + timedelta(days=4),
                     "end": start + timedelta(days=12),
                     "admin": admin_id,
+                    "created_at": created_at,
+                    "updated_at": created_at,
                 },
             )
             await session.commit()
@@ -989,14 +1256,20 @@ async def execute_harness() -> dict[str, str]:
     engine = _create_dedicated_engine(url)
     snapshot: PublicSnapshot | None = None
     identity: TargetIdentity | None = None
-    test_error: BaseException | None = None
-    cleanup_error: BaseException | None = None
+    test_error: tuple[str, BaseException] | None = None
+    cleanup_error: tuple[str, BaseException] | None = None
     results: dict[str, str] = {}
     test_ids = tuple(uuid4() for _ in range(8))
     run_token = uuid4()
+    execution_stage = "read-only preflight"
+    cleanup_stage = "connection disposal"
+    schema_creation_attempted = False
+    schema_created = False
 
     try:
         identity, snapshot = await _read_only_preflight(engine, url, expected)
+        execution_stage = "private-schema creation"
+        schema_creation_attempted = True
         await _create_private_schema(
             engine,
             url,
@@ -1004,6 +1277,7 @@ async def execute_harness() -> dict[str, str]:
             snapshot,
             run_token,
         )
+        schema_created = True
         translated_engine = engine.execution_options(
             schema_translate_map={None: SCHEMA}
         )
@@ -1012,26 +1286,42 @@ async def execute_harness() -> dict[str, str]:
             expire_on_commit=False,
             autoflush=False,
         )
+        execution_stage = "record seeding"
         admin_id, _provider_id, seeded_ids = await _seed_private_records(
             seed_factory,
             test_ids,
         )
+        execution_stage = "concurrency matrix"
         results = await _run_matrix(engine, admin_id, seeded_ids)
+    except HarnessStageError as exc:
+        test_error = (
+            f"{execution_stage} / {exc.stage}",
+            exc,
+        )
     except BaseException as exc:
-        test_error = exc
+        test_error = (
+            execution_stage,
+            exc,
+        )
     finally:
         checked_out = engine.sync_engine.pool.checkedout()
         try:
             await engine.dispose()
         except BaseException as exc:
-            cleanup_error = exc
+            cleanup_error = ("connection disposal", exc)
         if checked_out:
-            cleanup_error = HarnessSafetyError(
-                f"Refusing schema cleanup while {checked_out} database connections remain checked out."
+            cleanup_error = (
+                "connection disposal",
+                HarnessSafetyError(
+                    f"Refusing schema cleanup while {checked_out} database connections remain checked out."
+                ),
             )
         elif snapshot is not None:
-            cleanup_engine = _create_dedicated_engine(url)
+            cleanup_engine: AsyncEngine | None = None
             try:
+                cleanup_stage = "cleanup engine initialization"
+                cleanup_engine = _create_dedicated_engine(url)
+                cleanup_stage = "cleanup identity verification"
                 async with cleanup_engine.connect() as connection:
                     async with connection.begin():
                         await connection.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -1045,6 +1335,7 @@ async def execute_harness() -> dict[str, str]:
                             )
                         ).scalar_one()
                     if owned:
+                        cleanup_stage = "private-schema drop"
                         async with connection.begin():
                             await connection.exec_driver_sql(
                                 f"DROP SCHEMA {_quote_schema()} CASCADE"
@@ -1054,6 +1345,7 @@ async def execute_harness() -> dict[str, str]:
                             "Schema exists but is not marked as created by this harness run; refusing to drop."
                         )
 
+                    cleanup_stage = "final cleanup verification"
                     async with connection.begin():
                         await connection.exec_driver_sql("SET TRANSACTION READ ONLY")
                         await _verify_private_absent(connection)
@@ -1066,28 +1358,53 @@ async def execute_harness() -> dict[str, str]:
                             )
             except BaseException as exc:
                 if cleanup_error is None:
-                    cleanup_error = exc
+                    cleanup_error = (cleanup_stage, exc)
             finally:
-                try:
-                    await cleanup_engine.dispose()
-                except BaseException as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
+                if cleanup_engine is not None:
+                    try:
+                        cleanup_stage = "cleanup connection disposal"
+                        await cleanup_engine.dispose()
+                    except BaseException as exc:
+                        if cleanup_error is None:
+                            cleanup_error = ("cleanup connection disposal", exc)
 
     if cleanup_error is not None:
+        failed_stage, exc = cleanup_error
         raise HarnessSafetyError(
-            f"Mandatory cleanup or post-cleanup verification failed ({type(cleanup_error).__name__})."
-        ) from cleanup_error
+            f"{failed_stage} failed ({type(exc).__name__}); final cleanup state is not verified."
+        ) from exc
     if test_error is not None:
+        failed_stage, error = test_error
+        failure_type = (
+            error.failure_type
+            if isinstance(error, HarnessStageError)
+            else f"{type(error).__module__}.{type(error).__qualname__}"
+        )
+        diagnostic = (
+            f" {error.diagnostic}"
+            if isinstance(error, HarnessStageError) and error.diagnostic
+            else ""
+        )
+        if snapshot is None:
+            cleanup_status = "read-only preflight did not complete; no schema writes were attempted"
+        elif schema_creation_attempted and not schema_created:
+            cleanup_status = "schema creation failed; cleanup and final-state verification passed"
+        elif schema_created:
+            cleanup_status = "test failed after schema creation; cleanup and final-state verification passed"
+        else:
+            cleanup_status = "no schema creation was attempted; absence and final-state verification passed"
         raise HarnessSafetyError(
-            f"Private-schema verification failed ({type(test_error).__name__}); cleanup verified."
-        ) from test_error
+            f"{failed_stage} failed ({failure_type}).{diagnostic} {cleanup_status}."
+        ) from error
     if identity is None or snapshot is None or len(results) != 8:
         raise HarnessSafetyError("Harness did not complete every required verification case.")
     _print_identity(identity)
+    print("Preflight: passed")
+    print("Private-schema creation: passed")
+    print("Concurrency matrix: passed (8 cases)")
     for case, outcome in results.items():
         print(f"{case}: {outcome}")
-    print("Cleanup: schema absent; test database public catalogue state, trigger/function, and Alembic revision unchanged")
+    print("Cleanup and final verification: passed; private schema absent and public state unchanged")
     return results
 
 

@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.tv_service import TVService
 from app.utils.exceptions import AppException, AuthorizationException
@@ -16,18 +16,13 @@ from app.utils.response import success_response
 
 class TVSubscriptionRequest(BaseModel):
     """Request schema for TV subscription requests."""
+    model_config = ConfigDict(extra="forbid")
 
-    user_id: UUID = Field(..., description="Identifier of the user making the subscription.")
-    provider: str = Field(..., description="TV provider such as DSTV, GOTV, or Startimes.")
     smart_card_number: str = Field(..., description="Smart card or IUC number.")
-    amount: Decimal = Field(..., gt=0, description="Subscription amount.")
+    quote_reference: str = Field(..., min_length=1, max_length=64, description="Customer catalogue quote to redeem.")
     transaction_pin: str = Field(..., min_length=4, description="Transaction PIN used to authorize the subscription.")
-    package_code: str | None = Field(default=None, description="Optional bouquet package code.")
-    service_type: str | None = Field(default=None, description="Optional service type.")
     wallet_id: UUID | None = Field(default=None, description="Optional wallet identifier.")
-    currency: str = Field(default="NGN", min_length=3, max_length=3, description="Currency code.")
     description: str | None = Field(default=None, description="Optional subscription description.")
-    provider_name: str | None = Field(default=None, description="Optional provider name.")
     metadata_payload: str | None = Field(default=None, description="Optional metadata payload.")
 
 
@@ -119,24 +114,18 @@ class TVController:
         authenticated_user_id = self._get_authenticated_user_id(request)
         if authenticated_user_id is None:
             raise AuthorizationException("Authentication required.")
-        if payload.user_id != authenticated_user_id:
-            raise AuthorizationException("Cannot subscribe to TV service for another user.")
         
         return await self._execute(
             action="purchase_tv",
             handler=self.tv_service.purchase_tv,
             payload={
-                "user_id": payload.user_id,
-                "provider": payload.provider,
+                "user_id": authenticated_user_id,
+                "provider": "",
                 "smart_card_number": payload.smart_card_number,
-                "amount": payload.amount,
+                "quote_reference": payload.quote_reference,
                 "transaction_pin": payload.transaction_pin,
-                "package_code": payload.package_code,
-                "service_type": payload.service_type,
                 "wallet_id": payload.wallet_id,
-                "currency": payload.currency,
                 "description": payload.description,
-                "provider_name": payload.provider_name,
                 "metadata_payload": payload.metadata_payload,
             },
             success_message="TV subscription initiated successfully.",

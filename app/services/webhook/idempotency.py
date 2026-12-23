@@ -32,7 +32,7 @@ class IdempotencyService:
 
     def _fail_open(self) -> bool:
         value = getattr(settings, "idempotency_fail_open", None)
-        return True if value is None else bool(value)
+        return False if value is None else bool(value)
 
     async def check_idempotency(self, *, event_id: str | None, provider_name: str | None) -> bool:
         if not event_id:
@@ -70,5 +70,14 @@ class IdempotencyService:
         try:
             # Mark completed; keep record for TTL to prevent replay.
             await redis_client.set(name=key, value="done", ex=self._ttl())
+        except Exception:
+            return None
+
+    async def clear_lock(self, *, event_id: str | None, provider_name: str | None) -> None:
+        if not event_id or not provider_name:
+            return None
+        try:
+            redis_client = await get_redis()
+            await redis_client.delete(self._cache_key(provider_name, event_id))
         except Exception:
             return None

@@ -252,6 +252,12 @@ class AdminService:
     async def list_providers(self, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.list_providers(**payload)
 
+    async def list_provider_setup(self, **payload: Any) -> dict[str, Any]:
+        return await self.provider_service.list_provider_setup()
+
+    async def create_provider_identity(self, **payload: Any) -> dict[str, Any]:
+        return await self.provider_service.create_provider_identity(**payload)
+
     async def configure_provider(self, *, provider_id: str, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.configure_provider(provider_id=provider_id, **payload)
 

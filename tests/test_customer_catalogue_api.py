@@ -136,11 +136,17 @@ async def _seed_product(
         )
         session.add(price)
         if include_variant:
+            service_identifier = f"service-{uuid4().hex[:8]}"
+            package_identifier = f"package-{uuid4().hex[:8]}"
+            if family_code in {"data", "tv"}:
+                package_identifier = f"{service_identifier}:{package_identifier}"
             session.add(
                 ProviderProductVariant(
                     product_id=product.id,
                     provider_id=provider.id,
-                    provider_package_identifier=f"package-{uuid4().hex[:8]}",
+                    provider_package_identifier=package_identifier,
+                    provider_service_identifier=service_identifier,
+                    provider_network_identifier=f"network-{uuid4().hex[:8]}",
                     provider_category_metadata='{"apiKey":"provider-secret"}',
                     is_available=available,
                     sync_status="succeeded",
@@ -198,6 +204,103 @@ def test_customer_quote_model_and_migration_are_registered():
             ):
                 revisions.append(node.value.value)
     assert revisions.count("scal016_customer_quotes") == 1
+
+
+def test_scal016_and_scal017_downgrade_guards_preserve_history():
+    import ast
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parents[1]
+    for revision_name, protected_text in (
+        ("scal016_customer_quotes", "customer_quotes"),
+        ("scal017_catalogue_sync_provider_identity", "provider_code_snapshot"),
+    ):
+        migration_path = backend / "migrations" / "versions" / f"{revision_name}.py"
+        migration_source = migration_path.read_text(encoding="utf-8")
+        tree = ast.parse(migration_source)
+        downgrade = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "downgrade"
+        )
+        first = downgrade.body[0]
+        assert isinstance(first, ast.Expr)
+        assert isinstance(first.value, ast.Call)
+        assert isinstance(first.value.func, ast.Name)
+        assert first.value.func.id in {
+            "_guard_quotes_before_downgrade",
+            "_guard_sync_identity_before_downgrade",
+        }
+        assert protected_text in migration_source
+        assert "downgrade refused" in migration_source
+
+
+def test_scal018_migration_documents_irreversible_history_downgrade():
+    import ast
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parents[1]
+    migration_path = backend / "migrations" / "versions" / "scal018_provider_discovery_cost_evidence.py"
+    migration_source = migration_path.read_text(encoding="utf-8")
+    tree = ast.parse(migration_source)
+    assignments = {
+        node.targets[0].id: node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Constant)
+    }
+    assert assignments["revision"] == "scal018_provider_discovery_cost_evidence"
+    assert assignments["down_revision"] == "scal017_catalogue_sync_provider_identity"
+    assert "permanently deleted" in (ast.get_docstring(tree) or "")
+    assert "refuses to proceed" in (ast.get_docstring(tree) or "")
+
+    downgrade = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "downgrade"
+    )
+    first_statement = downgrade.body[0]
+    assert (
+        isinstance(first_statement, ast.Expr)
+        and isinstance(first_statement.value, ast.Call)
+        and isinstance(first_statement.value.func, ast.Name)
+        and first_statement.value.func.id == "_guard_history_before_downgrade"
+    )
+    assert "provider_product_discoveries" in migration_source
+    assert "catalogue_mapping_events" in migration_source
+    assert "provider_product_cost_observations" in migration_source
+    assert '("customer_quotes", "1 = 1")' in migration_source
+    assert "catalogue_origin <> 'legacy_unclassified'" in migration_source
+    assert "failure_code IS NOT NULL" in migration_source
+    called_operations = {
+        node.func.attr
+        for node in ast.walk(downgrade)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert {"drop_table", "drop_column", "drop_index"} <= called_operations
+
+    revisions: dict[str, str | None] = {}
+    revision_ids: list[str] = []
+    for path in (backend / "migrations" / "versions").glob("*.py"):
+        parsed = ast.parse(path.read_text(encoding="utf-8"))
+        values = {}
+        for node in parsed.body:
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id in {"revision", "down_revision"}
+            ):
+                values[node.targets[0].id] = ast.literal_eval(node.value)
+        if isinstance(values.get("revision"), str):
+            revision_ids.append(values["revision"])
+            revisions[values["revision"]] = values.get("down_revision")
+    assert len(revision_ids) == len(set(revision_ids))
+    assert all(parent in revisions for parent in revisions.values() if parent is not None)
+    parents = {parent for parent in revisions.values() if parent is not None}
+    assert [revision for revision in revisions if revision not in parents] == [
+        "scal019_quote_purchase_consumption"
+    ]
 
 
 @pytest.mark.asyncio
@@ -330,10 +433,11 @@ async def test_quote_uses_effective_customer_price_and_is_idempotent_and_owner_s
 async def test_quote_expiration_is_returned_and_persisted(customer_catalogue_client):
     client, factory = customer_catalogue_client
     customer_id, product_id, _ = await _seed_product(factory)
+    headers = {**_customer_headers(customer_id), "Idempotency-Key": "expires-after-thirty"}
     created = await client.post(
         "/catalogue/quotes",
         json={"product_id": str(product_id), "currency": "NGN"},
-        headers={**_customer_headers(customer_id), "Idempotency-Key": "expires-after-thirty"},
+        headers=headers,
     )
     reference = created.json()["reference"]
     async with factory() as session:
@@ -357,6 +461,14 @@ async def test_quote_expiration_is_returned_and_persisted(customer_catalogue_cli
     assert expired.status_code == 200
     assert expired.json()["status"] == "expired"
     assert persisted.status == "expired"
+
+    replay = await client.post(
+        "/catalogue/quotes",
+        json={"product_id": str(product_id), "currency": "NGN"},
+        headers=headers,
+    )
+    assert replay.status_code == 409
+    assert "expired" in replay.json()["detail"].lower()
 
 
 @pytest.mark.asyncio
@@ -386,7 +498,7 @@ async def test_quote_rejects_unconfirmed_unavailable_and_unsupported_products(
         family_code="airtime",
         service_mode="amount_based",
     )
-    unsupported = await client.post(
+    amount_based = await client.post(
         "/catalogue/quotes",
         json={"product_id": str(variable_product), "currency": "NGN"},
         headers={**_customer_headers(variable_customer), "Idempotency-Key": "variable-product"},
@@ -395,7 +507,8 @@ async def test_quote_rejects_unconfirmed_unavailable_and_unsupported_products(
     assert unavailable.status_code == 409
     assert unknown.status_code == 409
     assert "not confirmed" in unknown.json()["detail"]
-    assert unsupported.status_code == 422
+    assert amount_based.status_code == 201
+    assert Decimal(amount_based.json()["amount"]) == Decimal("650.00")
 
 
 @pytest.mark.asyncio

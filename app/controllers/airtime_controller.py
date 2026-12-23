@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.airtime_service import AirtimeService
 from app.utils.exceptions import AppException, AuthorizationException
@@ -16,16 +16,13 @@ from app.utils.response import success_response
 
 class AirtimePurchaseRequest(BaseModel):
     """Request schema for airtime purchase requests."""
+    model_config = ConfigDict(extra="forbid")
 
-    user_id: UUID = Field(..., description="Identifier of the user making the purchase.")
     phone_number: str = Field(..., description="Recipient phone number.")
-    network: str | None = Field(default=None, description="Optional network operator name, such as MTN or Glo.")
-    amount: Decimal = Field(..., gt=0, description="Airtime amount to purchase.")
+    quote_reference: str = Field(..., min_length=1, max_length=64, description="Customer catalogue quote to redeem.")
     transaction_pin: str = Field(..., min_length=4, description="Transaction PIN used to authorize the purchase.")
     wallet_id: UUID | None = Field(default=None, description="Optional wallet identifier.")
-    currency: str = Field(default="NGN", min_length=3, max_length=3, description="Currency code.")
     description: str | None = Field(default=None, description="Optional purchase description.")
-    provider_name: str | None = Field(default=None, description="Optional provider name.")
     metadata_payload: str | None = Field(default=None, description="Optional metadata payload.")
 
 
@@ -97,22 +94,17 @@ class AirtimeController:
         authenticated_user_id = self._get_authenticated_user_id(request)
         if authenticated_user_id is None:
             raise AuthorizationException("Authentication required.")
-        if payload.user_id != authenticated_user_id:
-            raise AuthorizationException("Cannot purchase airtime for another user.")
 
         return await self._execute(
             action="purchase_airtime",
             handler=self.airtime_service.purchase_airtime,
             payload={
-                "user_id": payload.user_id,
+                "user_id": authenticated_user_id,
                 "phone_number": payload.phone_number,
-                "network": payload.network,
-                "amount": payload.amount,
+                "quote_reference": payload.quote_reference,
                 "transaction_pin": payload.transaction_pin,
                 "wallet_id": payload.wallet_id,
-                "currency": payload.currency,
                 "description": payload.description,
-                "provider_name": payload.provider_name,
                 "metadata_payload": payload.metadata_payload,
             },
             success_message="Airtime purchase initiated successfully.",

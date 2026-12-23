@@ -14,6 +14,19 @@ branch_labels = None
 depends_on = None
 
 
+def _guard_quotes_before_downgrade() -> None:
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    if not inspector.has_table("customer_quotes"):
+        return
+    result = bind.execute(sa.text("SELECT 1 FROM customer_quotes LIMIT 1"))
+    if result.first() is not None:
+        raise RuntimeError(
+            "scal016 downgrade refused because customer_quotes contains records; "
+            "preserve quote history and use a forward repair migration."
+        )
+
+
 def upgrade() -> None:
     op.create_table(
         "customer_quotes",
@@ -66,6 +79,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    _guard_quotes_before_downgrade()
     op.drop_index("ix_customer_quotes_status_expiry", table_name="customer_quotes")
     op.drop_index("ix_customer_quotes_customer_created", table_name="customer_quotes")
     op.drop_index("ix_customer_quotes_expires_at", table_name="customer_quotes")

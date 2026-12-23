@@ -51,7 +51,7 @@ class HealthFake:
         self.failures.append(kwargs)
 
 
-async def execute_failover(providers, operation, *, healthy=None, max_retries=1, timeout=0.05):
+async def execute_failover(providers, operation, *, healthy=None, max_retries=1, timeout=0.05, provider_identifier=None):
     selector = ProviderSelector(provider_repository=ProviderRepositoryFake(providers))
     health = HealthFake(healthy=healthy)
     failover = ProviderFailoverService(
@@ -66,6 +66,7 @@ async def execute_failover(providers, operation, *, healthy=None, max_retries=1,
         operation=operation,
         category="Gift Cards",
         service_type="giftcard",
+        provider_identifier=provider_identifier,
         use_cache=False,
     ), health
 
@@ -83,6 +84,37 @@ async def test_priority_is_descending_and_provider_code_is_not_service_type():
 
     assert selected.code == "cardtonic"
     assert selected.code != "giftcard"
+
+
+@pytest.mark.asyncio
+async def test_provider_identifier_limits_selection_and_failover():
+    providers = [
+        make_provider(code="sogo", priority=10),
+        make_provider(code="cardtonic", priority=100),
+    ]
+    selector = ProviderSelector(provider_repository=ProviderRepositoryFake(providers))
+    selected = await selector.select_provider(
+        category="Gift Cards",
+        service_type="giftcard",
+        provider_identifier="sogo",
+        use_cache=False,
+    )
+
+    calls = []
+
+    async def operation(provider):
+        calls.append(provider.code)
+        return {"status": "completed"}
+
+    await execute_failover(
+        providers,
+        operation,
+        max_retries=1,
+        provider_identifier="sogo",
+    )
+
+    assert selected.code == "sogo"
+    assert calls == ["sogo"]
 
 
 @pytest.mark.asyncio

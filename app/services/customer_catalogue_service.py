@@ -108,7 +108,11 @@ class CustomerCatalogueService:
                 )
                 if existing is not None:
                     self._expire_quote_if_needed(existing, datetime.now(timezone.utc))
-                    return self._replay(existing, fingerprint), False
+                    replay = self._replay(existing, fingerprint)
+                    if replay.status == "expired":
+                        await self.repository.save(replay)
+                        raise QuoteConflict("The quote for this Idempotency-Key has expired.")
+                    return replay, False
 
                 product = await self.repository.get_public_product(payload.product_id)
                 if product is None:
@@ -177,7 +181,11 @@ class CustomerCatalogueService:
                 if existing is None:
                     raise
                 self._expire_quote_if_needed(existing, datetime.now(timezone.utc))
-                return self._replay(existing, fingerprint), False
+                replay = self._replay(existing, fingerprint)
+                if replay.status == "expired":
+                    await self.repository.save(replay)
+                    raise QuoteConflict("The quote for this Idempotency-Key has expired.")
+                return replay, False
 
     async def get_quote(self, *, customer_id: UUID, reference: str) -> CustomerQuote:
         async with self.session.begin():
@@ -273,8 +281,14 @@ class CustomerCatalogueService:
             for value in (payload.face_value, payload.face_value_currency, payload.card_type, payload.country, payload.subtype)
         ):
             raise InvalidQuoteInput("Gift-card details can be supplied only for gift-card products.")
-        elif product.service_mode != "fixed_package":
-            raise QuoteNotSupported("Quotes are currently supported only for fixed-package products.")
+        elif product.service_mode not in {"fixed_package", "amount_based"}:
+            raise QuoteNotSupported(
+                "Quotes are currently supported only for fixed-package and amount-based products."
+            )
+        elif product.family.code in {"data", "tv"} and product.service_mode != "fixed_package":
+            raise QuoteNotSupported(
+                f"{product.family.name} quotes require a fixed-package customer product."
+            )
 
     @staticmethod
     def _normalize_idempotency_key(value: str) -> str:

@@ -12,6 +12,55 @@ from app.services.data.purchase import DataPurchaseService
 from app.utils.exceptions import PaymentException
 
 
+class FakeCataloguePurchaseService:
+    def __init__(self, amount: Decimal, network: str | None, bundle_code: str | None) -> None:
+        self.amount = amount
+        self.network = network
+        self.bundle_code = bundle_code
+
+    async def consume_quote(self, **kwargs):
+        provider = SimpleNamespace(id=uuid4(), code="aidapay", name="AidaPay", is_active=True)
+        variant = SimpleNamespace(
+            id=uuid4(),
+            provider=provider,
+            provider_network_identifier=self.network,
+            provider_service_identifier=self.network,
+            provider_package_identifier=f"{self.network}:{self.bundle_code}",
+        )
+        product = SimpleNamespace(id=uuid4(), network_identifier=self.network, denomination=self.amount)
+        return SimpleNamespace(
+            quote_reference=kwargs["quote_reference"],
+            amount=self.amount,
+            fulfilment_amount=self.amount,
+            currency="NGN",
+            selling_price_id=uuid4(),
+            price_revision=1,
+            product_code="DATA",
+            product=product,
+            variant=variant,
+            provider=provider,
+            provider_package_code=self.bundle_code or "DATA-PACKAGE",
+        )
+
+
+@pytest.fixture(autouse=True)
+def catalogue_quote_for_legacy_purchase_tests(monkeypatch):
+    original = DataPurchaseService.purchase_data
+
+    async def quoted_purchase(self, *args, **kwargs):
+        amount = kwargs.get("amount", Decimal("0"))
+        kwargs["quote_reference"] = "QTE_TEST"
+        kwargs["amount"] = amount
+        self.catalogue_purchase_service = FakeCataloguePurchaseService(
+            amount=Decimal(str(amount)),
+            network=kwargs.get("network"),
+            bundle_code=kwargs.get("bundle_code"),
+        )
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(DataPurchaseService, "purchase_data", quoted_purchase)
+
+
 class FakeWalletRepository:
     def __init__(self) -> None:
         self.wallet = SimpleNamespace(
@@ -267,10 +316,11 @@ async def test_data_purchase_service_processes_existing_transaction_with_provide
 
     result = await service.process_data_purchase(
         transaction=transaction,
-        provider_name="requested-provider",
+        provider_name="aidapay",
     )
 
     assert provider_manager.calls[0]["operation"] == "buy_data"
+    assert provider_manager.calls[0]["preferred_provider"] == "aidapay"
     assert provider_manager.calls[0]["network"] == "GLO"
     assert provider_manager.calls[0]["bundle_code"] == "GLO-2GB"
     assert result["provider"] == "aidapay"

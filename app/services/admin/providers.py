@@ -5,18 +5,30 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from app.models.audit_log import AuditLog
+from app.models.provider import Provider
 from app.repositories.admin_repository import AdminRepository
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.provider_repository import ProviderRepository
 from app.services.provider.health import ProviderHealthService
 from app.services.provider.selector import ProviderSelector
+from app.services.provider_runtime_configuration import runtime_configuration_status
+from app.schemas.provider_schema import ProviderCreate
+from app.utils.provider_identifiers import normalize_provider_identifier
 from app.utils.exceptions import AuthorizationException, ValidationException
 
 
 class ProviderAdministrationService:
     """Service for managing providers and integrations."""
+
+    _KNOWN_IDENTITIES = {
+        "aidapay": "AidaPay",
+        "vtugate": "VTUGate",
+        "sogo": "Sogo",
+        "clubconnect": "ClubKonnect",
+    }
 
     def __init__(
         self,
@@ -56,6 +68,119 @@ class ProviderAdministrationService:
             "meta": {"source": "admin.providers", "page": page, "page_size": page_size},
         }
 
+    async def list_provider_setup(self) -> dict[str, Any]:
+        if self.provider_repository is None:
+            raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
+        providers = await self.provider_repository.list_registered_providers()
+        items = []
+        for code, name in self._KNOWN_IDENTITIES.items():
+            matches = [
+                provider
+                for provider in providers
+                if normalize_provider_identifier(provider.code) == code
+                or normalize_provider_identifier(provider.name) == code
+            ]
+            if len(matches) > 1:
+                raise ValidationException(
+                    detail=f"Provider identity '{name}' resolves to multiple database records.",
+                    error_code="PROVIDER_IDENTITY_AMBIGUOUS",
+                )
+            provider = matches[0] if matches else None
+            runtime = runtime_configuration_status(code)
+            items.append(
+                {
+                    "id": str(provider.id) if provider else None,
+                    "code": provider.code if provider else code,
+                    "name": provider.name if provider else name,
+                    "category": provider.category if provider else None,
+                    "status": provider.status if provider else "not_configured",
+                    "is_active": bool(provider.is_active) if provider else False,
+                    "environment": provider.environment if provider else None,
+                    "supported_categories": self._supported_categories(code),
+                    **runtime,
+                }
+            )
+        return {"items": items}
+
+    async def create_provider_identity(
+        self,
+        *,
+        admin_id: UUID,
+        payload: ProviderCreate,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if self.provider_repository is None or self.session is None:
+            raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
+        if payload.metadata_payload:
+            raise ValidationException(
+                detail="Provider metadata cannot be used to store runtime credentials or setup data.",
+                error_code="PROVIDER_METADATA_UNSUPPORTED",
+            )
+        if not payload.category.strip():
+            raise ValidationException(
+                detail="Provider category is required.",
+                error_code="PROVIDER_CATEGORY_REQUIRED",
+            )
+
+        try:
+            async with self.session.begin():
+                await self._require_authorized_admin({"admin_id": admin_id})
+                normalized_code = normalize_provider_identifier(payload.code)
+                canonical_name = self._KNOWN_IDENTITIES.get(normalized_code)
+                if canonical_name is None:
+                    raise ValidationException(
+                        detail="Only the configured catalogue providers can be registered through this setup flow.",
+                        error_code="UNSUPPORTED_PROVIDER_IDENTITY",
+                    )
+                if normalize_provider_identifier(payload.name) != normalized_code:
+                    raise ValidationException(
+                        detail="Provider name and code must identify the same supported provider.",
+                        error_code="PROVIDER_IDENTITY_MISMATCH",
+                    )
+                category = payload.category.strip().lower()
+                if category not in self._supported_categories(normalized_code):
+                    raise ValidationException(
+                        detail=f"{canonical_name} does not support catalogue category '{category}'.",
+                        error_code="PROVIDER_CATEGORY_UNSUPPORTED",
+                    )
+                existing = await self.provider_repository.get_provider_by_normalized_identifier(normalized_code)
+                if existing is not None:
+                    raise ValidationException(
+                        detail=f"{canonical_name} is already registered as provider '{existing.code}'.",
+                        error_code="PROVIDER_ALREADY_REGISTERED",
+                    )
+                provider = await self.provider_repository.create_provider(
+                    Provider(
+                        code=normalized_code,
+                        name=canonical_name,
+                        category=category,
+                        description=payload.description.strip() if payload.description else None,
+                        status="inactive",
+                        is_active=False,
+                        environment=(payload.environment or "production").strip().lower(),
+                        priority=payload.priority or 0,
+                        base_url=None,
+                        credential_ref=None,
+                        metadata_payload=None,
+                    )
+                )
+                await self._create_audit_log(
+                    actor_admin_id=admin_id,
+                    action="admin.provider.identity_created",
+                    description="Provider identity registered without runtime secrets.",
+                    resource_id=str(provider.id),
+                    old_value={},
+                    new_value=self._serialize_provider(provider),
+                )
+        except IntegrityError as exc:
+            if any(marker in str(exc.orig).lower() for marker in ("uq_providers_code", "uq_providers_name")):
+                raise ValidationException(
+                    detail=f"{canonical_name} is already registered.",
+                    error_code="PROVIDER_ALREADY_REGISTERED",
+                ) from exc
+            raise
+        return self._serialize_provider(provider)
+
     async def configure_provider(self, *, provider_id: str, **payload: Any) -> dict[str, Any]:
         if self.provider_repository is None or self.session is None:
             raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
@@ -63,6 +188,20 @@ class ProviderAdministrationService:
         actor_admin_id = await self._require_authorized_admin(payload)
         action = str(payload.get("action") or "update").strip().lower()
         config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+        supported_fields = {
+            "description",
+            "environment",
+            "priority",
+            "api_version",
+            "is_active",
+            "status",
+            "health_status",
+        }
+        if any(key not in supported_fields for key in config):
+            raise ValidationException(
+                detail="Provider identity and runtime adapter settings are managed separately; use the approved runtime configuration mechanism.",
+                error_code="PROVIDER_RUNTIME_CONFIGURATION_UNSUPPORTED",
+            )
 
         try:
             provider_uuid = UUID(str(provider_id))
@@ -77,6 +216,14 @@ class ProviderAdministrationService:
         update_fields = self._extract_provider_updates(config)
         priority = update_fields.pop("priority", None)
         state_updates = self._extract_provider_state_updates(action=action, config=update_fields)
+        if state_updates.get("is_active") is True or str(state_updates.get("status", "")).lower() == "active":
+            runtime = runtime_configuration_status(provider.code)
+            if not runtime["runtime_configuration_ready"]:
+                missing = ", ".join(runtime["missing_configuration"])
+                raise ValidationException(
+                    detail=f"Provider runtime configuration is incomplete: {missing}.",
+                    error_code="PROVIDER_RUNTIME_CONFIGURATION_MISSING",
+                )
 
         async with self.session.begin():
             updated = provider
@@ -131,6 +278,7 @@ class ProviderAdministrationService:
         return admin_id
 
     def _serialize_provider(self, provider: Any) -> dict[str, Any]:
+        runtime = runtime_configuration_status(provider.code)
         return {
             "id": str(provider.id),
             "code": provider.code,
@@ -141,26 +289,31 @@ class ProviderAdministrationService:
             "is_active": provider.is_active,
             "environment": provider.environment,
             "priority": provider.priority,
-            "base_url": provider.base_url,
             "api_version": provider.api_version,
-            "credential_ref": provider.credential_ref,
             "health_status": provider.health_status,
-            "metadata_payload": provider.metadata_payload,
+            "supported_categories": self._supported_categories(provider.code),
+            **runtime,
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
         }
 
+    @classmethod
+    def _supported_categories(cls, code: str) -> list[str]:
+        normalized = normalize_provider_identifier(code)
+        if normalized == "clubkonnect":
+            normalized = "clubconnect"
+        return {
+            "aidapay": ["airtime", "data", "electricity", "tv"],
+            "vtugate": ["airtime", "data", "electricity"],
+            "sogo": ["gift_cards"],
+            "clubconnect": [],
+        }.get(normalized, [])
+
     def _extract_provider_updates(self, config: dict[str, Any]) -> dict[str, Any]:
         allowed_fields = {
-            "name",
-            "code",
-            "category",
             "description",
             "environment",
             "priority",
-            "base_url",
             "api_version",
-            "credential_ref",
-            "metadata_payload",
         }
         return {key: value for key, value in config.items() if key in allowed_fields}
 
@@ -168,12 +321,27 @@ class ProviderAdministrationService:
         updates: dict[str, Any] = {}
         if action == "enable":
             updates["is_active"] = True
+            updates["status"] = "active"
         elif action == "disable":
             updates["is_active"] = False
+            updates["status"] = "inactive"
 
         for field in ("is_active", "status", "health_status"):
             if field in config:
                 updates[field] = config.pop(field)
+        requested_status = updates.get("status")
+        requested_active = updates.get("is_active")
+        status_active = str(requested_status).strip().lower() == "active" if requested_status is not None else None
+        if requested_active is not None and status_active is not None and requested_active != status_active:
+            raise ValidationException(
+                detail="Provider status and activation state must agree.",
+                error_code="PROVIDER_STATE_MISMATCH",
+            )
+        if requested_active is not None:
+            updates["status"] = "active" if requested_active else "inactive"
+        elif status_active is not None:
+            updates["is_active"] = status_active
+            updates["status"] = "active" if status_active else "inactive"
         return updates
 
     async def _apply_provider_configuration(

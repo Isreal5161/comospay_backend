@@ -22,6 +22,7 @@ from app.controllers.tv_controller import (
     TVValidationRequest,
 )
 from app.repositories.provider_repository import ProviderRepository
+from app.repositories.catalogue_repository import CatalogueRepository
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.repositories.ledger_repository import LedgerRepository
 from app.repositories.system_settings_repository import SystemSettingsRepository
@@ -41,6 +42,7 @@ from app.services.tv.reconciliation import TVReconciliationService
 from app.services.tv.validation import TVValidationService
 from app.services.ledger_service import LedgerService
 from app.services.tv_service import TVService
+from app.services.catalogue_purchase_service import CataloguePurchaseService
 from app.services.wallet import (
     WalletFundingService,
     WalletManager,
@@ -106,6 +108,7 @@ async def get_tv_service(session: AsyncSession = Depends(get_db)) -> TVService:
         cost_snapshot_service=ProviderCostSnapshotService(
             ProviderAcquisitionCostRepository(session=session)
         ),
+        catalogue_purchase_service=CataloguePurchaseService(CatalogueRepository(session)),
     )
     reconciliation_service = TVReconciliationService(
         provider_service=provider_service,

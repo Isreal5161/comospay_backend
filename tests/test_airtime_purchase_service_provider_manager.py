@@ -10,6 +10,53 @@ import pytest
 from app.services.airtime.purchase import AirtimePurchaseService
 
 
+class FakeCataloguePurchaseService:
+    def __init__(self, amount: Decimal, network: str | None) -> None:
+        self.amount = amount
+        self.network = network
+
+    async def consume_quote(self, **kwargs):
+        provider = SimpleNamespace(id=uuid4(), code="aidapay", name="AidaPay", is_active=True)
+        variant = SimpleNamespace(
+            id=uuid4(),
+            provider=provider,
+            provider_network_identifier=self.network,
+            provider_service_identifier=self.network,
+            provider_package_identifier=f"airtime-{self.amount}",
+        )
+        product = SimpleNamespace(id=uuid4(), network_identifier=self.network, denomination=self.amount)
+        return SimpleNamespace(
+            quote_reference=kwargs["quote_reference"],
+            amount=self.amount,
+            fulfilment_amount=self.amount,
+            currency="NGN",
+            selling_price_id=uuid4(),
+            price_revision=1,
+            product_code="AIRTIME",
+            product=product,
+            variant=variant,
+            provider=provider,
+            provider_package_code=f"airtime-{self.amount}",
+        )
+
+
+@pytest.fixture(autouse=True)
+def catalogue_quote_for_legacy_purchase_tests(monkeypatch):
+    original = AirtimePurchaseService.purchase_airtime
+
+    async def quoted_purchase(self, *args, **kwargs):
+        amount = kwargs.get("amount", Decimal("0"))
+        kwargs["quote_reference"] = "QTE_TEST"
+        kwargs["amount"] = amount
+        self.catalogue_purchase_service = FakeCataloguePurchaseService(
+            amount=Decimal(str(amount)),
+            network=kwargs.get("network"),
+        )
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(AirtimePurchaseService, "purchase_airtime", quoted_purchase)
+
+
 class FakeWalletRepository:
     def __init__(self) -> None:
         self.wallet = SimpleNamespace(
@@ -24,6 +71,9 @@ class FakeWalletRepository:
         if wallet_id == self.wallet.id:
             return self.wallet
         return None
+
+    async def get_by_id_for_update(self, wallet_id):
+        return await self.get_by_id(wallet_id)
 
     async def get_user_wallet(self, *, user_id):
         if user_id == self.wallet.user_id:
@@ -171,10 +221,11 @@ async def test_airtime_purchase_service_processes_existing_transaction_with_prov
 
     result = await service.process_airtime_purchase(
         transaction=transaction,
-        provider_name="requested-provider",
+        provider_name="aidapay",
     )
 
     assert provider_manager.calls[0]["operation"] == "buy_airtime"
+    assert provider_manager.calls[0]["preferred_provider"] == "aidapay"
     assert provider_manager.calls[0]["network"] == "GLO"
     assert result["provider"] == "aidapay"
     assert transaction.provider_name == "aidapay"

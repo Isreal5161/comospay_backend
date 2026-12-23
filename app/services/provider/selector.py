@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 from app.models.provider import Provider
 from app.repositories.provider_repository import ProviderRepository
 from app.utils.exceptions import ValidationException
+from app.utils.provider_identifiers import normalize_provider_identifier
 
 
 class ProviderSelector:
@@ -35,11 +36,17 @@ class ProviderSelector:
         category: str,
         service_type: str | None = None,
         environment: str | None = None,
+        provider_identifier: str | None = None,
         use_cache: bool = True,
     ) -> Provider:
         """Select the highest-ranked provider for the requested category."""
         self._ensure_category(category)
-        cache_key = self._cache_key(category=category, service_type=service_type, environment=environment)
+        cache_key = self._cache_key(
+            category=category,
+            service_type=service_type,
+            environment=environment,
+            provider_identifier=provider_identifier,
+        )
 
         if use_cache:
             cached = await self._get_cached_selection(cache_key)
@@ -47,6 +54,12 @@ class ProviderSelector:
                 return cached
 
         providers = await self.provider_repository.get_active_providers(category=category, service_type=service_type)
+        if provider_identifier:
+            expected = normalize_provider_identifier(provider_identifier)
+            providers = [
+                provider for provider in providers
+                if normalize_provider_identifier(provider.code or provider.name) == expected
+            ]
         if not providers:
             raise ValidationException("No active providers are available for the requested category.")
 
@@ -167,12 +180,21 @@ class ProviderSelector:
         }
         return mapping.get(category, 1)
 
-    def _cache_key(self, *, category: str, service_type: str | None, environment: str | None) -> str:
+    def _cache_key(
+        self,
+        *,
+        category: str,
+        service_type: str | None,
+        environment: str | None,
+        provider_identifier: str | None = None,
+    ) -> str:
         parts = ["provider:selection", category.lower()]
         if service_type:
             parts.append(service_type.lower())
         if environment:
             parts.append(environment.lower())
+        if provider_identifier:
+            parts.append(normalize_provider_identifier(provider_identifier))
         return ":".join(parts)
 
     def _parse_metadata(self, payload: str | None) -> dict[str, Any]:

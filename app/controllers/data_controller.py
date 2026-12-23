@@ -6,7 +6,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.data_service import DataService
 from app.utils.exceptions import AppException, AuthorizationException
@@ -16,17 +16,13 @@ from app.utils.response import success_response
 
 class DataPurchaseRequest(BaseModel):
     """Request schema for data purchase requests."""
+    model_config = ConfigDict(extra="forbid")
 
-    user_id: UUID = Field(..., description="Identifier of the user making the purchase.")
     phone_number: str = Field(..., description="Recipient phone number.")
-    amount: Decimal = Field(..., gt=0, description="Data amount to purchase.")
+    quote_reference: str = Field(..., min_length=1, max_length=64, description="Customer catalogue quote to redeem.")
     transaction_pin: str = Field(..., min_length=4, description="Transaction PIN used to authorize the purchase.")
-    network: str | None = Field(default=None, description="Optional network operator name, such as MTN or Glo.")
-    plan_id: str | None = Field(default=None, description="Optional data plan identifier.")
     wallet_id: UUID | None = Field(default=None, description="Optional wallet identifier.")
-    currency: str = Field(default="NGN", min_length=3, max_length=3, description="Currency code.")
     description: str | None = Field(default=None, description="Optional purchase description.")
-    provider_name: str | None = Field(default=None, description="Optional provider name.")
     metadata_payload: str | None = Field(default=None, description="Optional metadata payload.")
 
 
@@ -100,23 +96,17 @@ class DataController:
         authenticated_user_id = self._get_authenticated_user_id(request)
         if authenticated_user_id is None:
             raise AuthorizationException("Authentication required.")
-        if payload.user_id != authenticated_user_id:
-            raise AuthorizationException("Cannot purchase data for another user.")
 
         return await self._execute(
             action="purchase_data",
             handler=self.data_service.purchase_data,
             payload={
-                "user_id": payload.user_id,
+                "user_id": authenticated_user_id,
                 "phone_number": payload.phone_number,
-                "amount": payload.amount,
+                "quote_reference": payload.quote_reference,
                 "transaction_pin": payload.transaction_pin,
-                "network": payload.network,
-                "plan_id": payload.plan_id,
                 "wallet_id": payload.wallet_id,
-                "currency": payload.currency,
                 "description": payload.description,
-                "provider_name": payload.provider_name,
                 "metadata_payload": payload.metadata_payload,
             },
             success_message="Data purchase initiated successfully.",

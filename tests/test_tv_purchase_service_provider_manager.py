@@ -15,6 +15,56 @@ from app.services.tv.purchase import TVPurchaseService
 from app.utils.exceptions import PaymentException
 
 
+class FakeCataloguePurchaseService:
+    def __init__(self, amount: Decimal, provider: str | None, package_code: str | None) -> None:
+        self.amount = amount
+        self.provider = provider
+        self.package_code = package_code
+
+    async def consume_quote(self, **kwargs):
+        provider = SimpleNamespace(id=uuid4(), code="aidapay", name="AidaPay", is_active=True)
+        variant = SimpleNamespace(
+            id=uuid4(),
+            provider=provider,
+            provider_network_identifier=self.provider,
+            provider_service_identifier=self.provider,
+            provider_package_identifier=f"{self.provider}:{self.package_code}",
+            provider_package_name="COMPACT",
+        )
+        product = SimpleNamespace(id=uuid4(), network_identifier=self.provider, denomination=self.amount)
+        return SimpleNamespace(
+            quote_reference=kwargs["quote_reference"],
+            amount=self.amount,
+            fulfilment_amount=self.amount,
+            currency="NGN",
+            selling_price_id=uuid4(),
+            price_revision=1,
+            product_code="TV",
+            product=product,
+            variant=variant,
+            provider=provider,
+            provider_package_code=self.package_code or "TV-PACKAGE",
+        )
+
+
+@pytest.fixture(autouse=True)
+def catalogue_quote_for_legacy_purchase_tests(monkeypatch):
+    original = TVPurchaseService.purchase_tv
+
+    async def quoted_purchase(self, *args, **kwargs):
+        amount = kwargs.get("amount", Decimal("0"))
+        kwargs["quote_reference"] = "QTE_TEST"
+        kwargs["amount"] = amount
+        self.catalogue_purchase_service = FakeCataloguePurchaseService(
+            amount=Decimal(str(amount)),
+            provider=kwargs.get("provider"),
+            package_code=kwargs.get("package_code"),
+        )
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TVPurchaseService, "purchase_tv", quoted_purchase)
+
+
 class FakeWalletRepository:
     def __init__(self) -> None:
         self.wallet = SimpleNamespace(
@@ -189,10 +239,11 @@ async def test_tv_purchase_service_executes_provider_manager_subscribe_tv() -> N
         transaction_pin="1234",
         package_code="DTV-1",
         service_type="COMPACT",
-        provider_name="requested-provider",
+        provider_name="aidapay",
     )
 
     assert provider_manager.calls[0]["operation"] == "subscribe_tv"
+    assert provider_manager.calls[0]["preferred_provider"] == "aidapay"
     assert provider_manager.calls[0]["smart_card_number"] == "1234567890"
     assert provider_manager.calls[0]["provider_code"] == "DSTV"
     assert provider_manager.calls[0]["package"] == "COMPACT"

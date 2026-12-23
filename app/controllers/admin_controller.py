@@ -20,6 +20,7 @@ from app.schemas.admin_schema import (
 from app.schemas.api_key_schema import APIKeyCreate, APIKeyRevokeSchema, APIKeyUpdate
 from app.schemas.audit_log_schema import AuditLogFilterSchema
 from app.schemas.kyc_schema import KYCApprovalSchema
+from app.schemas.provider_schema import ProviderCreate
 from app.utils.exceptions import AppException, AuthenticationException, AuthorizationException
 from app.utils.logger import get_logger, log_api_event
 from app.utils.response import success_response
@@ -1164,6 +1165,34 @@ class AdminController:
             handler=self._resolve_handler("list_providers"),
             payload={"admin_id": target_admin_id},
             success_message="Providers retrieved successfully.",
+        )
+
+    async def list_provider_setup(self, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
+        return await self._execute(
+            action="list_provider_setup",
+            handler=self._resolve_handler("list_provider_setup"),
+            payload={"admin_id": target_admin_id},
+            success_message="Provider setup readiness retrieved successfully.",
+        )
+
+    async def create_provider_identity(
+        self,
+        payload: ProviderCreate,
+        admin_id: UUID | None = None,
+        *,
+        request: Request,
+    ) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
+        return await self._execute(
+            action="create_provider_identity",
+            handler=self._resolve_handler("create_provider_identity"),
+            payload={
+                "admin_id": target_admin_id,
+                "payload": payload,
+                "request_id": getattr(request.state, "request_id", None),
+            },
+            success_message="Provider identity registered without runtime secrets.",
         )
 
     async def configure_provider(self, provider_id: UUID, payload: ProviderManagementRequest, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:

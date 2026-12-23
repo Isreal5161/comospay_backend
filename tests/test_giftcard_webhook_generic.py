@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -10,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.controllers.webhook_controller import WebhookController
+from app.services.giftcard_service import GiftCardService
 from app.services.webhook.giftcard import GiftCardWebhookService
 from app.services.webhook_service import WebhookService
 from app.utils.exceptions import ValidationException
@@ -34,6 +33,10 @@ class GiftCardServiceFake:
         self.provider_operations.append(operation)
         return object()
 
+    async def process_webhook(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"status": "succeeded", **kwargs}
+
     async def reconcile_transaction(self, **kwargs):
         self.calls.append(kwargs)
         return {"status": "succeeded", **kwargs}
@@ -44,6 +47,7 @@ class IdempotencyFake:
         self.accepted = accepted
         self.calls = []
         self.releases = []
+        self.clears = []
 
     async def check_idempotency(self, **kwargs):
         self.calls.append(kwargs)
@@ -51,6 +55,9 @@ class IdempotencyFake:
 
     async def release_lock(self, **kwargs):
         self.releases.append(kwargs)
+
+    async def clear_lock(self, **kwargs):
+        self.clears.append(kwargs)
 
 
 def provider(*, code="sogo", is_active=True, status="active"):
@@ -65,20 +72,20 @@ def provider(*, code="sogo", is_active=True, status="active"):
 
 
 @pytest.mark.asyncio
-async def test_generic_giftcard_webhook_resolves_active_provider_and_reconciles():
+async def test_generic_giftcard_webhook_resolves_active_provider_and_delegates():
     giftcard = GiftCardServiceFake()
     service = GiftCardWebhookService(
         giftcard_service=giftcard,
-        provider_repository=ProviderRepositoryFake([provider(code="sogo")]),
+        provider_repository=ProviderRepositoryFake([provider(code="prestmit")]),
     )
 
     result = await service.process_webhook(
-        provider_name="SOGO",
+        provider_name="PRESTMIT",
         payload={"transaction_reference": "giftcard-buy-1", "status": "completed"},
     )
 
     assert result["status"] == "succeeded"
-    assert giftcard.calls == [{"reference": "giftcard-buy-1", "provider_name": "sogo"}]
+    assert giftcard.calls == [{"reference": "giftcard-buy-1", "provider_name": "prestmit"}]
 
 
 @pytest.mark.asyncio
@@ -93,28 +100,49 @@ async def test_generic_giftcard_webhook_rejects_unknown_or_inactive_provider():
 
 
 @pytest.mark.asyncio
-async def test_generic_giftcard_webhook_resolves_provider_reference_when_reference_missing():
+async def test_generic_giftcard_webhook_forwards_provider_reference_unchanged():
+    giftcard = GiftCardServiceFake()
+    service = GiftCardWebhookService(
+        giftcard_service=giftcard,
+        provider_repository=ProviderRepositoryFake([provider(code="cardtonic")]),
+    )
+
+    class LookupRepository:
+        async def get_by_provider_reference(self, *, provider_name, provider_reference):
+            assert provider_name == "cardtonic"
+            assert provider_reference == "SOGO-REF-42"
+            return SimpleNamespace(reference="giftcard-buy-provider-ref")
+
+    service.giftcard_service.reconciliation_service = SimpleNamespace(transaction_repository=LookupRepository())
+
+    await service.process_webhook(
+        provider_name="cardtonic",
+        payload={"provider_reference": "SOGO-REF-42", "status": "completed"},
+    )
+
+    assert giftcard.calls == [{
+        "reference": "giftcard-buy-provider-ref",
+        "provider_name": "cardtonic",
+    }]
+
+
+@pytest.mark.asyncio
+async def test_sogo_webhook_service_delegates_to_authoritative_processing():
     giftcard = GiftCardServiceFake()
     service = GiftCardWebhookService(
         giftcard_service=giftcard,
         provider_repository=ProviderRepositoryFake([provider(code="sogo")]),
     )
 
-    class LookupRepository:
-        async def get_by_provider_reference(self, provider_reference, *, provider_name=None):
-            assert provider_reference == "SOGO-REF-42"
-            assert provider_name == "sogo"
-            return SimpleNamespace(reference="giftcard-buy-provider-ref")
-
-    service.giftcard_service.reconciliation_service = SimpleNamespace(transaction_repository=LookupRepository())
-
     await service.process_webhook(
-        provider_name="SOGO",
-        payload={"provider_reference": "SOGO-REF-42", "status": "completed"},
+        provider_name="sogo",
+        payload={"id": "evt-sogo-1", "data": {"reference": "SOGO-REF-1"}},
     )
 
-    assert giftcard.calls[0]["reference"] == "giftcard-buy-provider-ref"
-    assert giftcard.calls[0]["provider_name"] == "sogo"
+    assert giftcard.calls == [{
+        "provider_name": "sogo",
+        "payload": {"id": "evt-sogo-1", "data": {"reference": "SOGO-REF-1"}},
+    }]
 
 
 @pytest.mark.asyncio
@@ -122,11 +150,11 @@ async def test_generic_giftcard_webhook_rejects_missing_reference_before_reconci
     giftcard = GiftCardServiceFake()
     service = GiftCardWebhookService(
         giftcard_service=giftcard,
-        provider_repository=ProviderRepositoryFake([provider()]),
+        provider_repository=ProviderRepositoryFake([provider(code="cardtonic")]),
     )
 
     with pytest.raises(ValidationException, match="transaction reference is required"):
-        await service.process_webhook(provider_name="sogo", payload={"status": "completed"})
+        await service.process_webhook(provider_name="cardtonic", payload={"status": "completed"})
 
     assert not giftcard.calls
 
@@ -175,6 +203,30 @@ async def test_webhook_service_releases_idempotency_after_success():
     assert idempotency.releases == [{"event_id": "evt-2", "provider_name": "sogo"}]
 
 
+@pytest.mark.asyncio
+async def test_webhook_service_clears_idempotency_after_processing_failure():
+    idempotency = IdempotencyFake(accepted=True)
+
+    class FailingGiftCardWebhookFake:
+        async def process_webhook(self, **kwargs):
+            raise ValidationException("invalid gift-card event")
+
+    service = WebhookService(
+        giftcard_service=FailingGiftCardWebhookFake(),
+        idempotency_service=idempotency,
+    )
+
+    with pytest.raises(ValidationException, match="invalid gift-card event"):
+        await service.process_giftcard_webhook(
+            provider_name="sogo",
+            event_id="evt-failed",
+            payload={"reference": "ref-failed"},
+        )
+
+    assert idempotency.clears == [{"event_id": "evt-failed", "provider_name": "sogo"}]
+    assert idempotency.releases == []
+
+
 class RequestFake:
     def __init__(self, payload, headers):
         self.payload = payload
@@ -188,6 +240,7 @@ class ControllerServiceFake:
     def __init__(self, verified):
         self.verified = verified
         self.processed = False
+        self.security_service = None
 
     async def verify_signature(self, **kwargs):
         return self.verified
@@ -198,66 +251,137 @@ class ControllerServiceFake:
 
 
 @pytest.mark.asyncio
-async def test_sogo_giftcard_controller_accepts_valid_payload_and_signature(monkeypatch):
+async def test_sogo_giftcard_controller_is_disabled_until_signature_contract_is_verified():
     service = ControllerServiceFake(verified=True)
     controller = WebhookController(service)
-    monkeypatch.setattr(
-        "app.controllers.webhook_controller.settings",
-        SimpleNamespace(sogo_webhook_secret="configured-secret"),
-    )
-    payload = {
-        "event_type": "transaction_completed",
-        "reference": "giftcard-buy-1",
-        "provider_reference": "SOGO-XYZ789",
-        "status": "success",
-    }
-    body = json.dumps(payload).encode()
-    signature = "hmac-sha256=" + hmac.new(b"configured-secret", body, hashlib.sha256).hexdigest()
-    request = RequestFake(payload, {"x-sogo-signature": signature})
-
-    response = await controller.handle_sogo_giftcard_webhook(request)
-
-    assert response["data"]["status"] == "succeeded"
-    assert service.processed is True
-
-
-@pytest.mark.asyncio
-async def test_sogo_giftcard_controller_rejects_missing_required_fields(monkeypatch):
-    service = ControllerServiceFake(verified=True)
-    controller = WebhookController(service)
-    monkeypatch.setattr(
-        "app.controllers.webhook_controller.settings",
-        SimpleNamespace(sogo_webhook_secret="configured-secret"),
-    )
-    request = RequestFake({"event_type": "transaction_completed", "reference": "giftcard-buy-1"}, {"x-sogo-signature": "hmac-sha256=abc"})
-
     with pytest.raises(HTTPException) as exc_info:
-        await controller.handle_sogo_giftcard_webhook(request)
+        await controller.handle_sogo_giftcard_webhook(RequestFake({}, {}))
 
-    assert exc_info.value.status_code == 400
+    assert exc_info.value.status_code == 503
+    assert "signature contract is verified" in exc_info.value.detail
     assert not service.processed
 
 
 @pytest.mark.asyncio
-async def test_sogo_giftcard_controller_rejects_invalid_signature(monkeypatch):
+async def test_sogo_webhook_uses_authoritative_status_and_payout_not_event_fields():
+    transaction = SimpleNamespace(
+        reference="internal-ref-1",
+        provider_name="Sogo",
+        provider_reference="SOGO-REF-1",
+        transaction_type="giftcard_sell",
+    )
+
+    class TransactionRepositoryFake:
+        async def get_by_provider_reference(self, *, provider_name, provider_reference):
+            assert provider_name is None
+            assert provider_reference == "SOGO-REF-1"
+            return transaction
+
+    class SogoIntegrationFake:
+        async def get_transaction_status(self, *, provider_reference):
+            assert provider_reference == "SOGO-REF-1"
+            return {
+                "status": "completed",
+                "provider_reference": "SOGO-REF-1",
+                "payout_amount": 125000,
+                "payout_currency": "NGN",
+            }
+
+    class TradingServiceFake:
+        async def lookup_provider_transaction_status(
+            self,
+            *,
+            provider_reference,
+            provider_identifier,
+            provider_operation,
+        ):
+            assert provider_identifier == "sogo"
+            return await provider_operation(SimpleNamespace(code="sogo", name="Sogo"))
+
+        async def process_verified_provider_status(self, **kwargs):
+            return kwargs
+
+    service = GiftCardService(
+        trading_service=TradingServiceFake(),
+        valuation_service=SimpleNamespace(),
+        pricing_service=SimpleNamespace(),
+        settlement_service=SimpleNamespace(),
+        reconciliation_service=SimpleNamespace(
+            transaction_repository=TransactionRepositoryFake(),
+        ),
+        provider_integration_builder=lambda _provider: SogoIntegrationFake(),
+    )
+
+    result = await service.process_webhook(
+        provider_name="sogo",
+        payload={
+            "event": "transaction.completed",
+            "status": "failed",
+            "payout_amount": 1,
+            "data": {"reference": "SOGO-REF-1", "status": "failed", "payout_amount": 1},
+        },
+    )
+
+    assert result["reference"] == "internal-ref-1"
+    assert result["provider_name"] == "sogo"
+    assert result["provider_response"]["status"] == "completed"
+    assert result["provider_response"]["payout_amount"] == 125000
+
+
+@pytest.mark.asyncio
+async def test_sogo_webhook_lookup_failure_does_not_apply_event_state():
+    transaction = SimpleNamespace(
+        reference="internal-ref-2",
+        provider_name="Sogo",
+        provider_reference="SOGO-REF-2",
+        transaction_type="giftcard_sell",
+        status="pending",
+        credit_applied=False,
+    )
+
+    class TransactionRepositoryFake:
+        async def get_by_provider_reference(self, *, provider_name, provider_reference):
+            return transaction
+
+    class SogoIntegrationFake:
+        async def get_transaction_status(self, *, provider_reference):
+            raise TimeoutError("provider timeout")
+
+    class TradingServiceFake:
+        async def lookup_provider_transaction_status(self, *, provider_reference, provider_identifier, provider_operation):
+            return await provider_operation(SimpleNamespace(code="sogo", name="Sogo"))
+
+        async def process_verified_provider_status(self, **kwargs):
+            raise AssertionError("an unverified lookup response must not be applied")
+
+    service = GiftCardService(
+        trading_service=TradingServiceFake(),
+        valuation_service=SimpleNamespace(),
+        pricing_service=SimpleNamespace(),
+        settlement_service=SimpleNamespace(),
+        reconciliation_service=SimpleNamespace(transaction_repository=TransactionRepositoryFake()),
+        provider_integration_builder=lambda _provider: SogoIntegrationFake(),
+    )
+
+    with pytest.raises(TimeoutError, match="provider timeout"):
+        await service.process_webhook(
+            provider_name="sogo",
+            payload={"data": {"reference": "SOGO-REF-2", "status": "completed", "payout_amount": 999999}},
+        )
+
+    assert transaction.status == "pending"
+    assert transaction.credit_applied is False
+
+
+@pytest.mark.asyncio
+async def test_generic_giftcard_controller_rejects_sogo_until_signature_contract_is_verified():
     service = ControllerServiceFake(verified=True)
     controller = WebhookController(service)
-    monkeypatch.setattr(
-        "app.controllers.webhook_controller.settings",
-        SimpleNamespace(sogo_webhook_secret="configured-secret"),
-    )
-    payload = {
-        "event_type": "transaction_completed",
-        "reference": "giftcard-buy-1",
-        "provider_reference": "SOGO-XYZ789",
-        "status": "success",
-    }
-    request = RequestFake(payload, {"x-sogo-signature": "hmac-sha256=bad"})
-
+    request = RequestFake({"provider_name": "SOGO", "reference": "SOGO-REF"}, {})
     with pytest.raises(HTTPException) as exc_info:
-        await controller.handle_sogo_giftcard_webhook(request)
+        await controller.handle_giftcard_webhook(request)
 
-    assert exc_info.value.status_code == 401
+    assert exc_info.value.status_code == 503
     assert not service.processed
 
 
@@ -267,10 +391,10 @@ async def test_giftcard_controller_verifies_signature_before_processing(monkeypa
     controller = WebhookController(service)
     monkeypatch.setattr(
         "app.controllers.webhook_controller.settings",
-        SimpleNamespace(sogo_webhook_secret="configured-secret"),
+        SimpleNamespace(aidapay_webhook_secret="configured-secret"),
     )
     request = RequestFake(
-        {"provider_name": "sogo", "reference": "ref-3"},
+        {"provider_name": "aidapay", "reference": "ref-3"},
         {"x-webhook-signature": "bad", "x-webhook-timestamp": "1234567890"},
     )
 

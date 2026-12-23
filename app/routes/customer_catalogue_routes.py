@@ -147,7 +147,8 @@ def _quote_data(quote: CustomerQuote) -> dict:
         "face_value_currency": quote.face_value_currency,
         "card_type": quote.card_type,
         "country": quote.country,
-        "status": quote.status,
+        "status": "consumed" if quote.consumed_at is not None else quote.status,
         "created_at": quote.created_at,
         "expires_at": quote.expires_at,
+        "consumed_at": quote.consumed_at,
     }

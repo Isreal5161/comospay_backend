@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -15,6 +15,8 @@ from app.models.catalogue import (
     CustomerProduct,
     CustomerSellingPrice,
     ProductFamily,
+    ProviderProductCostObservation,
+    ProviderProductDiscovery,
     ProviderProductVariant,
 )
 from app.models.provider import Provider
@@ -247,6 +249,60 @@ class CatalogueRepository:
             )
         )
         return result.scalar_one_or_none()
+
+    async def get_customer_quote_for_update(
+        self,
+        *,
+        customer_id: UUID,
+        reference: str,
+    ) -> CustomerQuote | None:
+        result = await self.session.execute(
+            select(CustomerQuote)
+            .where(
+                CustomerQuote.customer_id == customer_id,
+                CustomerQuote.reference == reference,
+            )
+            .with_for_update()
+        )
+        return result.scalar_one_or_none()
+
+    async def lock_customer_quote_purchase(self, *, reference: str) -> None:
+        if self.session.get_bind().dialect.name != "postgresql":
+            return
+        await self.session.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtext("customer-quote-purchase"),
+                    func.hashtext(reference),
+                )
+            )
+        )
+
+    async def consume_customer_quote_atomic(
+        self,
+        *,
+        customer_id: UUID,
+        reference: str,
+        transaction_reference: str,
+        consumed_at: datetime,
+    ) -> bool:
+        statement = (
+            update(CustomerQuote)
+            .where(
+                CustomerQuote.customer_id == customer_id,
+                CustomerQuote.reference == reference,
+                CustomerQuote.consumed_at.is_(None),
+                CustomerQuote.purchase_transaction_reference.is_(None),
+            )
+            .values(
+                consumed_at=consumed_at,
+                purchase_transaction_reference=transaction_reference,
+                updated_at=consumed_at,
+            )
+        )
+        result = await self.session.execute(statement)
+        await self.session.flush()
+        return int(result.rowcount or 0) == 1
 
     async def add_quote(self, quote: CustomerQuote) -> CustomerQuote:
         self.session.add(quote)
@@ -529,6 +585,152 @@ class CatalogueRepository:
                 "Provider package identifier is mapped to multiple catalogue variants."
             )
         return variants[0] if variants else None
+
+    async def get_discovery(
+        self,
+        discovery_id: UUID,
+    ) -> ProviderProductDiscovery | None:
+        result = await self.session.execute(
+            select(ProviderProductDiscovery)
+            .options(
+                joinedload(ProviderProductDiscovery.provider),
+                joinedload(ProviderProductDiscovery.product_family),
+                joinedload(ProviderProductDiscovery.mapped_product),
+            )
+            .where(ProviderProductDiscovery.id == discovery_id)
+        )
+        return result.scalars().unique().one_or_none()
+
+    async def get_discovery_for_update(
+        self,
+        discovery_id: UUID,
+    ) -> ProviderProductDiscovery | None:
+        result = await self.session.execute(
+            select(ProviderProductDiscovery)
+            .options(
+                selectinload(ProviderProductDiscovery.provider),
+                selectinload(ProviderProductDiscovery.product_family),
+                selectinload(ProviderProductDiscovery.mapped_product),
+            )
+            .where(ProviderProductDiscovery.id == discovery_id)
+            .with_for_update()
+        )
+        return result.scalars().unique().one_or_none()
+
+    async def get_discovery_by_identity(
+        self,
+        *,
+        provider_id: UUID,
+        family_id: UUID,
+        provider_package_identifier: str,
+    ) -> ProviderProductDiscovery | None:
+        result = await self.session.execute(
+            select(ProviderProductDiscovery).where(
+                ProviderProductDiscovery.provider_id == provider_id,
+                ProviderProductDiscovery.product_family_id == family_id,
+                ProviderProductDiscovery.provider_package_identifier == provider_package_identifier,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def list_discoveries_for_provider_family(
+        self,
+        *,
+        provider_id: UUID,
+        family_id: UUID,
+    ) -> list[ProviderProductDiscovery]:
+        result = await self.session.execute(
+            select(ProviderProductDiscovery).where(
+                ProviderProductDiscovery.provider_id == provider_id,
+                ProviderProductDiscovery.product_family_id == family_id,
+            )
+        )
+        return list(result.scalars().all())
+
+    async def list_discoveries(
+        self,
+        *,
+        page: int,
+        page_size: int,
+        status: str | None = None,
+        provider_id: UUID | None = None,
+        family_id: UUID | None = None,
+    ) -> tuple[list[ProviderProductDiscovery], int]:
+        statement = select(ProviderProductDiscovery).options(
+            joinedload(ProviderProductDiscovery.provider),
+            joinedload(ProviderProductDiscovery.product_family),
+            joinedload(ProviderProductDiscovery.mapped_product),
+        )
+        if status is not None:
+            statement = statement.where(ProviderProductDiscovery.status == status)
+        if provider_id is not None:
+            statement = statement.where(ProviderProductDiscovery.provider_id == provider_id)
+        if family_id is not None:
+            statement = statement.where(ProviderProductDiscovery.product_family_id == family_id)
+        total_result = await self.session.execute(
+            select(func.count()).select_from(statement.order_by(None).subquery())
+        )
+        result = await self.session.execute(
+            statement.order_by(
+                ProviderProductDiscovery.last_seen_at.desc(),
+                ProviderProductDiscovery.id,
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        return list(result.scalars().unique().all()), int(total_result.scalar_one() or 0)
+
+    async def list_product_cost_observations(
+        self,
+        *,
+        product_id: UUID,
+        at: datetime | None = None,
+    ) -> list[ProviderProductCostObservation]:
+        effective_at = at or datetime.now(timezone.utc)
+        result = await self.session.execute(
+            select(ProviderProductCostObservation)
+            .where(
+                ProviderProductCostObservation.customer_product_id == product_id,
+                ProviderProductCostObservation.effective_from <= effective_at,
+                or_(
+                    ProviderProductCostObservation.effective_until.is_(None),
+                    ProviderProductCostObservation.effective_until > effective_at,
+                ),
+                or_(
+                    ProviderProductCostObservation.expires_at.is_(None),
+                    ProviderProductCostObservation.expires_at > effective_at,
+                ),
+            )
+            .order_by(
+                ProviderProductCostObservation.provider_id,
+                ProviderProductCostObservation.observed_at.desc(),
+                ProviderProductCostObservation.created_at.desc(),
+            )
+        )
+        return list(result.scalars().all())
+
+    async def list_product_cost_history(
+        self,
+        *,
+        product_id: UUID,
+        page: int,
+        page_size: int,
+    ) -> tuple[list[ProviderProductCostObservation], int]:
+        statement = select(ProviderProductCostObservation).where(
+            ProviderProductCostObservation.customer_product_id == product_id
+        )
+        total_result = await self.session.execute(
+            select(func.count()).select_from(statement.order_by(None).subquery())
+        )
+        result = await self.session.execute(
+            statement.order_by(
+                ProviderProductCostObservation.observed_at.desc(),
+                ProviderProductCostObservation.id,
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        return list(result.scalars().all()), int(total_result.scalar_one() or 0)
 
     async def lock_provider_package_scope(
         self,

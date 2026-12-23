@@ -17,6 +17,7 @@ from app.routes.airtime_routes import get_airtime_service as get_airtime_domain_
 from app.routes.data_routes import get_data_service as get_data_domain_service
 from app.routes.education_routes import get_education_service as get_education_domain_service
 from app.routes.electricity_routes import get_electricity_service as get_electricity_domain_service
+from app.routes.giftcard_routes import build_provider_integration as build_giftcard_provider_integration
 from app.routes.notification_routes import get_notification_service as get_notification_domain_service
 from app.routes.payment_routes import get_payment_service as get_payment_domain_service
 from app.routes.tv_routes import get_tv_service as get_tv_domain_service
@@ -165,6 +166,7 @@ def _build_giftcard_service(*, session: AsyncSession, provider_service: Provider
         pricing_service=pricing_service,
         settlement_service=settlement_service,
         reconciliation_service=reconciliation_service,
+        provider_integration_builder=build_giftcard_provider_integration,
     )
 
 

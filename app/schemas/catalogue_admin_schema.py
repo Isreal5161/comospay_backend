@@ -113,6 +113,70 @@ class ProviderVariantAvailabilityUpdate(BaseModel):
     is_available: bool
 
 
+class CatalogueDiscoveryMappingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: UUID | None = None
+    new_product: ProductCreate | None = None
+
+    @model_validator(mode="after")
+    def require_one_mapping_target(self) -> CatalogueDiscoveryMappingRequest:
+        if (self.product_id is None) == (self.new_product is None):
+            raise ValueError("Provide exactly one of product_id or new_product.")
+        return self
+
+
+class CatalogueDiscoveryRejectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class ProviderProductCostObservationCreate(BaseModel):
+    """Create an admin-configured estimate; verified evidence requires a separate review process."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    variant_id: UUID
+    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    currency: str = Field(min_length=3, max_length=3)
+    evidence_class: Literal["ADMIN_CONFIGURED"] = Field(
+        default="ADMIN_CONFIGURED",
+        description="Admin-entered estimate only; this request cannot assert verified evidence.",
+    )
+    source_reference: str = Field(
+        min_length=1,
+        max_length=500,
+        description="Reference supplied for the estimate; it is not independently verified.",
+    )
+    effective_from: datetime
+    effective_until: datetime | None = None
+    expires_at: datetime | None = None
+
+    @field_validator("currency")
+    @classmethod
+    def normalize_cost_currency(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if not normalized.isalpha():
+            raise ValueError("Currency must contain three alphabetic characters.")
+        return normalized
+
+    @field_validator("effective_from", "effective_until", "expires_at")
+    @classmethod
+    def require_cost_timezone(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is None:
+            raise ValueError("Cost observation dates must include a timezone.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_cost_dates(self) -> ProviderProductCostObservationCreate:
+        if self.effective_until is not None and self.effective_until <= self.effective_from:
+            raise ValueError("effective_until must be later than effective_from.")
+        if self.expires_at is not None and self.expires_at <= self.effective_from:
+            raise ValueError("expires_at must be later than effective_from.")
+        return self
+
+
 class SellingPriceCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -227,6 +291,7 @@ class ProductResponse(BaseModel):
     card_country: str | None
     card_format: str | None
     display_metadata: str | None
+    catalogue_origin: str = "legacy_unclassified"
     provider_variant_count: int
     selling_price_count: int
     created_at: datetime
@@ -299,6 +364,7 @@ class SyncRunResponse(BaseModel):
     updated_count: int
     deactivated_count: int
     error_summary: str | None
+    failure_code: str | None = None
 
 
 class SyncCapabilityResponse(BaseModel):
@@ -308,3 +374,6 @@ class SyncCapabilityResponse(BaseModel):
     implementation_status: str
     live_api_verified: bool
     reason: str | None = None
+    runtime_configuration_ready: bool = False
+    missing_configuration: list[str] = Field(default_factory=list)
+    configuration_notes: list[str] = Field(default_factory=list)

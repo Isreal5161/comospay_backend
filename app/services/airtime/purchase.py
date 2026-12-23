@@ -12,6 +12,7 @@ from app.models.wallet import Wallet
 from app.integrations.airtime.manager import ProviderManager
 from app.repositories.transaction_repository import TransactionRepository
 from app.services.provider_acquisition_cost_service import ProviderCostSnapshotService
+from app.services.catalogue_purchase_service import CataloguePurchaseError, CataloguePurchaseService
 from app.repositories.user_repository import UserRepository
 from app.repositories.wallet_repository import WalletRepository
 from app.services.ledger_service import LedgerService
@@ -35,6 +36,7 @@ class AirtimePurchaseService:
         wallet_repository: WalletRepository,
         cost_snapshot_service: ProviderCostSnapshotService | None = None,
         ledger_service: LedgerService | None = None,
+        catalogue_purchase_service: CataloguePurchaseService | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.wallet_service = wallet_service
@@ -45,6 +47,7 @@ class AirtimePurchaseService:
         self.wallet_repository = wallet_repository
         self.cost_snapshot_service = cost_snapshot_service
         self.ledger_service = ledger_service
+        self.catalogue_purchase_service = catalogue_purchase_service
         self.logger = logger or logging.getLogger(__name__)
 
     async def purchase_airtime(
@@ -52,7 +55,8 @@ class AirtimePurchaseService:
         *,
         user_id: UUID,
         phone_number: str,
-        amount: Decimal | float | int,
+        amount: Decimal | float | int = Decimal("0"),
+        quote_reference: str | None = None,
         transaction_pin: str,
         network: str | None = None,
         wallet_id: UUID | None = None,
@@ -64,22 +68,66 @@ class AirtimePurchaseService:
     ) -> dict[str, Any]:
         """Create a new airtime purchase, debit the wallet, and dispatch it through provider orchestration."""
         amount_value = self._normalize_amount(amount)
-        self._validate_purchase_request(user_id=user_id, phone_number=phone_number, amount=amount_value, transaction_pin=transaction_pin)
+        if not quote_reference:
+            raise ValidationException("A customer catalogue quote is required for airtime purchases.")
+        if self.catalogue_purchase_service is None:
+            raise ValidationException("Customer catalogue purchasing is unavailable.")
 
         await self._ensure_user_exists(user_id)
         wallet = await self._resolve_wallet(user_id=user_id, wallet_id=wallet_id)
         await self.wallet_service.verify_transaction_pin(user_id=user_id, pin=transaction_pin)
-        balance = await self._get_wallet_balance(wallet_id=wallet.id)
-        if balance < amount_value:
-            raise WalletException("Insufficient wallet balance for airtime purchase.")
 
         reference = self.generate_reference()
+        catalogue_metadata: dict[str, Any] | None = None
         self.logger.info(
             "airtime_purchase_started",
             extra={"reference": reference, "user_id": str(user_id), "phone_number": phone_number, "amount": str(amount_value)},
         )
 
         async with self._transaction_scope():
+            if quote_reference is not None and self.catalogue_purchase_service is not None:
+                try:
+                    selection = await self.catalogue_purchase_service.consume_quote(
+                        customer_id=user_id,
+                        quote_reference=quote_reference,
+                        transaction_reference=reference,
+                        transaction_type="airtime_purchase",
+                    )
+                except CataloguePurchaseError as exc:
+                    raise ValidationException(str(exc)) from exc
+                amount_value = selection.amount
+                currency = selection.currency
+                self._validate_purchase_request(
+                    user_id=user_id,
+                    phone_number=phone_number,
+                    amount=amount_value,
+                    transaction_pin=transaction_pin,
+                )
+                provider_name = selection.provider.code or selection.provider.name
+                network = (
+                    selection.variant.provider_network_identifier
+                    or selection.variant.provider_service_identifier
+                    or selection.product.network_identifier
+                )
+                catalogue_metadata = {
+                    "quote_reference": selection.quote_reference,
+                    "product_id": str(selection.product.id),
+                    "product_code": selection.product_code,
+                    "selling_price_id": str(selection.selling_price_id),
+                    "price_revision": selection.price_revision,
+                    "variant_id": str(selection.variant.id),
+                    "provider_code": provider_name,
+                    "provider_package_identifier": selection.variant.provider_package_identifier,
+                    "provider_service_identifier": selection.variant.provider_service_identifier,
+                    "provider_network_identifier": network,
+                    "fulfilment_amount": str(selection.fulfilment_amount),
+                }
+            if self.wallet_repository is not None:
+                wallet = await self.wallet_repository.get_by_id_for_update(wallet.id)
+                if wallet is None or wallet.user_id != user_id:
+                    raise ValidationException("Wallet was not found.")
+            if wallet.available_balance < amount_value:
+                raise WalletException("Insufficient wallet balance for airtime purchase.")
             transaction = Transaction(
                 reference=reference,
                 user_id=user_id,
@@ -93,7 +141,14 @@ class AirtimePurchaseService:
                 status="pending",
                 provider_name=provider_name,
                 description=description or f"Airtime purchase for {phone_number}",
-                metadata_payload=self._serialize_metadata({"phone_number": phone_number, "network": network, "wallet_id": str(wallet.id)}),
+                metadata_payload=self._serialize_metadata(
+                    {
+                        "phone_number": phone_number,
+                        "network": network,
+                        "wallet_id": str(wallet.id),
+                        **({"catalogue_purchase": catalogue_metadata} if catalogue_metadata else {}),
+                    }
+                ),
             )
             transaction = await self.transaction_repository.create_transaction(transaction)
             await self._debit_wallet(transaction=transaction, wallet=wallet, amount=amount_value)
@@ -116,15 +171,23 @@ class AirtimePurchaseService:
     ) -> dict[str, Any]:
         """Dispatch a pending airtime purchase to the provider and update its outcome."""
         resolved = await self._resolve_transaction(transaction=transaction, reference=reference)
+        persisted_metadata = self._parse_metadata(resolved.metadata_payload)
+        catalogue_purchase = persisted_metadata.get("catalogue_purchase")
+        fulfilment_amount = str(resolved.amount)
+        if isinstance(catalogue_purchase, dict):
+            provider_name = str(catalogue_purchase.get("provider_code") or "")
+            network = str(catalogue_purchase.get("provider_network_identifier") or "")
+            fulfilment_amount = str(catalogue_purchase.get("fulfilment_amount") or resolved.amount)
 
         self.logger.info("airtime_purchase_provider_execution", extra={"reference": resolved.reference})
         try:
             provider_response = self._normalize_provider_manager_response(
                 await self.provider_manager.execute(
                     "buy_airtime",
+                    preferred_provider=provider_name,
                     phone_number=self._extract_phone_number(resolved),
                     network=network or self._extract_network(resolved),
-                    amount=str(resolved.amount),
+                    amount=fulfilment_amount,
                     reference=resolved.reference,
                 )
             )
@@ -145,6 +208,7 @@ class AirtimePurchaseService:
             transaction_record.external_reference = transaction_record.provider_reference
             transaction_record.metadata_payload = self._serialize_metadata(
                 {
+                **self._parse_metadata(transaction_record.metadata_payload),
                     "provider_response": provider_response,
                     "phone_number": self._extract_phone_number(transaction_record),
                     "attempted": True,

@@ -8,6 +8,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.provider import Provider
+from app.utils.provider_identifiers import normalize_provider_identifier
 
 
 class ProviderRepository:
@@ -32,6 +33,24 @@ class ProviderRepository:
         """Retrieve a provider by name."""
         result = await self.session.execute(select(Provider).where(Provider.name == name))
         return result.scalar_one_or_none()
+
+    async def list_registered_providers(self) -> list[Provider]:
+        result = await self.session.execute(select(Provider).order_by(Provider.code, Provider.id))
+        return list(result.scalars().all())
+
+    async def get_provider_by_normalized_identifier(self, identifier: str) -> Provider | None:
+        normalized = normalize_provider_identifier(identifier)
+        if not normalized:
+            return None
+        matches = [
+            provider
+            for provider in await self.list_registered_providers()
+            if normalize_provider_identifier(provider.code) == normalized
+            or normalize_provider_identifier(provider.name) == normalized
+        ]
+        if len(matches) > 1:
+            raise ValueError("Provider identifier resolves to more than one database provider.")
+        return matches[0] if matches else None
 
     async def get_active_providers(
         self,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from urllib.parse import quote
 from typing import Any, Mapping
 
 import httpx
@@ -171,6 +172,26 @@ class SogoClient:
             headers=headers if headers else None,
             multipart=True,
             expected_status=201,
+        )
+
+    async def get_transaction_status(
+        self,
+        *,
+        provider_reference: str,
+        timeout: float | None = None,
+        request_id: str | None = None,
+    ) -> Any:
+        """Look up an existing Sogo transaction using its system reference."""
+        reference = str(provider_reference or "").strip()
+        if not reference:
+            raise SogoRequestError("Sogo transaction reference is required.")
+        return await self._request(
+            "GET",
+            f"/transactions/{quote(reference, safe='')}",
+            params={"type": "gift_card_sell"},
+            timeout=timeout,
+            request_id=request_id,
+            expected_status=200,
         )
 
     async def _request(

@@ -19,6 +19,8 @@ from app.controllers.airtime_controller import (
     AirtimeValidationRequest,
 )
 from app.repositories.provider_repository import ProviderRepository
+from app.repositories.catalogue_repository import CatalogueRepository
+from app.services.catalogue_purchase_service import CataloguePurchaseService
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.repositories.transaction_repository import TransactionRepository
 from app.repositories.user_repository import UserRepository
@@ -81,6 +83,7 @@ async def get_airtime_service(session: AsyncSession = Depends(get_db)) -> Airtim
         user_repository=user_repository,
         wallet_repository=wallet_repository,
         cost_snapshot_service=cost_snapshot_service,
+        catalogue_purchase_service=CataloguePurchaseService(CatalogueRepository(session)),
     )
     validation_service = AirtimeValidationService(wallet_service=wallet_service)
     reconciliation_service = AirtimeReconciliationService(

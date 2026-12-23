@@ -14,6 +14,7 @@ from app.services.giftcard.settlement import GiftCardSettlementService
 from app.services.giftcard.trading import GiftCardTradingService
 from app.services.giftcard.valuation import GiftCardValuationService
 from app.utils.exceptions import ValidationException
+from app.utils.provider_identifiers import normalize_provider_identifier
 
 
 class GiftCardService:
@@ -87,6 +88,8 @@ class GiftCardService:
         resolved_name = (provider_name or provider.code or provider.name or "").strip().lower()
         if not resolved_name:
             return None
+        if provider_name and normalize_provider_identifier(provider.code or provider.name) != normalize_provider_identifier(provider_name):
+            raise ValidationException("Selected provider does not match the requested provider.")
         return self.provider_integration_builder(provider)
 
     async def buy_giftcard(
@@ -364,6 +367,186 @@ class GiftCardService:
         )
         self._log_completion("reconcile_transaction", reference=reference)
         return result
+
+    async def process_webhook(
+        self,
+        *,
+        provider_name: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Process a gift-card event, verifying Sogo state with its transaction lookup."""
+        if not isinstance(payload, dict) or not payload:
+            raise ValidationException("Gift card webhook payload is required.")
+
+        normalized_provider = str(provider_name or "").strip().lower()
+        if not normalized_provider:
+            raise ValidationException("Gift card webhook provider is required.")
+
+        data = payload.get("data")
+        data_payload = data if isinstance(data, dict) else {}
+        if normalized_provider == "sogo":
+            return await self._process_sogo_webhook(data_payload=data_payload, payload=payload)
+
+        reference = str(
+            payload.get("reference")
+            or payload.get("transaction_reference")
+            or payload.get("internal_reference")
+            or data_payload.get("reference")
+            or data_payload.get("transaction_reference")
+            or ""
+        ).strip()
+        provider_reference = str(
+            payload.get("provider_reference")
+            or payload.get("provider_ref")
+            or payload.get("transaction_id")
+            or payload.get("transaction_ref")
+            or data_payload.get("provider_reference")
+            or data_payload.get("provider_ref")
+            or data_payload.get("transaction_id")
+            or ""
+        ).strip()
+        if not reference:
+            reconciliation_service = getattr(self, "reconciliation_service", None)
+            repository = getattr(reconciliation_service, "transaction_repository", None)
+            if repository is not None and provider_reference:
+                transaction = await repository.get_by_provider_reference(
+                    provider_name=normalized_provider,
+                    provider_reference=provider_reference,
+                )
+                if transaction is not None:
+                    reference = transaction.reference
+        if not reference:
+            raise ValidationException("Gift card webhook transaction reference is required.")
+
+        raw_status = (
+            payload.get("status")
+            or payload.get("event_type")
+            or payload.get("event")
+            or data_payload.get("status")
+            or data_payload.get("event")
+        )
+        normalized_status = str(raw_status or "").strip().lower()
+        if normalized_status.startswith("transaction_"):
+            normalized_status = normalized_status.split("_", 1)[1]
+        elif normalized_status.startswith("transaction."):
+            normalized_status = normalized_status.split(".", 1)[1]
+
+        status_map = {
+            "success": "succeeded",
+            "succeeded": "succeeded",
+            "completed": "succeeded",
+            "settled": "succeeded",
+            "paid": "succeeded",
+            "failure": "failed",
+            "failed": "failed",
+            "cancelled": "cancelled",
+            "declined": "failed",
+            "pending": "pending",
+            "processing": "pending",
+            "queued": "pending",
+            "timeout": "timeout",
+            "timed_out": "timeout",
+            "duplicate": "duplicate",
+        }
+        event_status = status_map.get(normalized_status)
+        if event_status is None:
+            raise ValidationException("Gift card webhook status is not recognized.")
+
+        payout_amount = payload.get("payout_amount")
+        if payout_amount is None:
+            payout_amount = data_payload.get("payout_amount")
+        payout_currency = payload.get("payout_currency")
+        if payout_currency is None:
+            payout_currency = data_payload.get("payout_currency")
+
+        async def provider_response(_provider: Provider) -> dict[str, Any]:
+            response: dict[str, Any] = {
+                "status": event_status,
+                "provider": normalized_provider,
+                "provider_reference": provider_reference or reference,
+                "provider_transaction_id": provider_reference or None,
+            }
+            if isinstance(payout_amount, dict):
+                raw_payout = payout_amount.get("raw")
+                response["payout_amount"] = raw_payout
+                if not payout_currency:
+                    payout_currency_value = payout_amount.get("currency")
+                    if payout_currency_value is not None:
+                        response["payout_currency"] = str(payout_currency_value)
+            elif payout_amount is not None:
+                response["payout_amount"] = payout_amount
+            if payout_currency is not None:
+                response["payout_currency"] = str(payout_currency)
+            return response
+
+        if normalized_provider == "sogo":
+            return await self.trading_service.process_giftcard_trade(
+                reference=reference,
+                provider_operation=provider_response,
+                provider_name=normalized_provider,
+            )
+        return await self.reconciliation_service.reconcile_transaction(
+            reference=reference,
+            provider_operation=provider_response,
+            provider_name=normalized_provider,
+        )
+
+    async def _process_sogo_webhook(
+        self,
+        *,
+        data_payload: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        repository = getattr(self.reconciliation_service, "transaction_repository", None)
+        if repository is None:
+            raise ValidationException("Gift card transaction repository is required for Sogo webhook processing.")
+
+        internal_reference = str(payload.get("internal_reference") or "").strip()
+        provider_reference = str(
+            payload.get("provider_reference")
+            or payload.get("provider_ref")
+            or data_payload.get("provider_reference")
+            or data_payload.get("provider_ref")
+            or data_payload.get("reference")
+            or payload.get("reference")
+            or ""
+        ).strip()
+
+        transaction = None
+        if internal_reference:
+            transaction = await repository.get_by_reference(internal_reference)
+            if transaction is not None and not provider_reference:
+                provider_reference = str(transaction.provider_reference or "").strip()
+        elif provider_reference:
+            transaction = await repository.get_by_provider_reference(
+                provider_name=None,
+                provider_reference=provider_reference,
+            )
+
+        if transaction is None or not provider_reference:
+            raise ValidationException("Sogo webhook transaction reference was not found.")
+        if normalize_provider_identifier(str(transaction.provider_name or "")) != "sogo":
+            raise ValidationException("Sogo webhook reference does not belong to Sogo.")
+        if transaction.transaction_type != "giftcard_sell":
+            raise ValidationException("Sogo webhook reference is not a gift-card sale.")
+        if transaction.provider_reference and transaction.provider_reference != provider_reference:
+            raise ValidationException("Sogo webhook provider reference does not match the transaction.")
+
+        provider_operation = self.build_provider_operation(
+            operation="status",
+            payload={"provider_reference": provider_reference},
+            provider_name="sogo",
+        )
+        provider_response = await self.trading_service.lookup_provider_transaction_status(
+            provider_reference=provider_reference,
+            provider_identifier="sogo",
+            provider_operation=provider_operation,
+        )
+        return await self.trading_service.process_verified_provider_status(
+            reference=transaction.reference,
+            provider_response=provider_response,
+            provider_name="sogo",
+        )
 
     async def reconcile_pending_transactions(
         self,

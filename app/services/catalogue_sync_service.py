@@ -19,10 +19,15 @@ from app.models.catalogue import (
     CatalogSyncRun,
     CustomerProduct,
     ProductFamily,
+    ProviderProductDiscovery,
     ProviderProductVariant,
 )
 from app.repositories.catalogue_repository import CatalogueRepository
 from app.utils.provider_identifiers import normalize_provider_identifier, provider_display_name
+from app.services.provider_runtime_configuration import (
+    catalogue_capability_status,
+    runtime_configuration_status,
+)
 
 
 class CatalogueSyncError(Exception):
@@ -98,6 +103,8 @@ class CatalogueSyncService:
     ) -> None:
         self.session = session
         self.repository = repository or CatalogueRepository(session)
+        self._uses_default_provider_manager = provider_manager is None
+        self._uses_default_sogo_provider = sogo_provider is None
         self.provider_manager = provider_manager or ProviderManager()
         self.sogo_provider = sogo_provider
 
@@ -156,6 +163,7 @@ class CatalogueSyncService:
                         "implementation_status": status_text,
                         "live_api_verified": False,
                         "reason": None if supported else self.unsupported_capability_message(provider_key, family_key),
+                        **catalogue_capability_status(provider_key, family_key),
                     }
                 )
         return capabilities
@@ -221,10 +229,33 @@ class CatalogueSyncService:
 
             if provider is None:
                 run.status = "failed"
+                run.failure_code = "provider_not_configured"
                 run.completed_at = datetime.now(timezone.utc)
                 run.error_summary = "configured provider record was not found"
                 await self.repository.save(run)
                 return run
+            if not provider.is_active or str(provider.status).strip().lower() != "active":
+                run.status = "failed"
+                run.failure_code = "provider_inactive"
+                run.completed_at = datetime.now(timezone.utc)
+                run.error_summary = "provider identity is registered but inactive"
+                await self.repository.save(run)
+                return run
+            if (
+                (self._uses_default_provider_manager and provider_key != "sogo")
+                or (self._uses_default_sogo_provider and provider_key == "sogo")
+            ):
+                runtime = runtime_configuration_status(provider_key)
+                if not runtime["runtime_configuration_ready"]:
+                    run.status = "failed"
+                    run.failure_code = "runtime_configuration_missing"
+                    run.completed_at = datetime.now(timezone.utc)
+                    run.error_summary = (
+                        "runtime credentials or endpoint settings are missing: "
+                        + ", ".join(runtime["missing_configuration"])
+                    )
+                    await self.repository.save(run)
+                    return run
             provider_id = provider.id
             family_id = family.id
 
@@ -235,15 +266,32 @@ class CatalogueSyncService:
                 network=network.strip() if network else None,
             )
         except (CatalogueSyncError, NoProviderAvailableError, SogoProviderUnavailableError) as exc:
-            return await self._finish_failed(run_id, self._safe_error("discovery", exc))
+            code = (
+                "provider_api_failure"
+                if self._default_provider_configuration_ready(provider_key)
+                else "runtime_configuration_missing"
+            )
+            return await self._finish_failed(
+                run_id,
+                self._safe_error("discovery", exc),
+                failure_code=code,
+            )
         except Exception as exc:
-            await self._finish_failed(run_id, self._safe_error("discovery", exc))
+            await self._finish_failed(
+                run_id,
+                self._safe_error("discovery", exc),
+                failure_code="provider_api_failure",
+            )
             raise
 
         self._deduplicate(discovery)
         if not discovery.candidates:
             discovery.errors.append("provider returned no usable catalogue products")
-            return await self._finish_failed(run_id, self._summarize_errors(discovery.errors))
+            return await self._finish_failed(
+                run_id,
+                self._summarize_errors(discovery.errors),
+                failure_code="provider_api_failure",
+            )
 
         try:
             return await self._persist_discovery(
@@ -257,6 +305,7 @@ class CatalogueSyncService:
                 await self._finish_failed(
                     run_id,
                     self._safe_error("persistence", exc),
+                    failure_code="persistence_failure",
                 )
             except Exception as status_error:
                 raise CatalogueSyncError(
@@ -955,67 +1004,91 @@ class CatalogueSyncService:
 
             for candidate in discovery.candidates:
                 try:
-                    is_new_variant = False
                     async with self.session.begin_nested():
                         await self.repository.lock_provider_package_scope(
                             provider_id=provider_id,
                             provider_package_identifier=candidate.package_identifier,
                         )
-                        product = await self.repository.get_product_by_code(candidate.product_code)
-                        if product is None:
-                            product = CustomerProduct(
-                                family_id=family.id,
-                                code=candidate.product_code,
-                                name=candidate.name,
-                                description=candidate.description,
-                                currency=candidate.currency,
-                                service_mode=candidate.service_mode,
-                                is_active=True,
-                                network_identifier=candidate.network_identifier,
-                                denomination=candidate.denomination,
-                                validity_days=candidate.validity_days,
-                                validity_unit="days" if candidate.validity_days else None,
-                                card_country=candidate.card_country,
-                                card_format=candidate.card_format,
-                            )
-                            await self.repository.add(product)
-                        elif product.family_id != family.id:
-                            raise CatalogueSyncError("normalized product code belongs to another family")
-
                         variant = await self.repository.get_variant(
                             provider_id=provider_id,
                             provider_package_identifier=candidate.package_identifier,
                         )
                         now = datetime.now(timezone.utc)
-                        if variant is None:
-                            variant = ProviderProductVariant(
-                                product_id=product.id,
+                        item = await self.repository.get_discovery_by_identity(
+                            provider_id=provider_id,
+                            family_id=family.id,
+                            provider_package_identifier=candidate.package_identifier,
+                        )
+                        is_new_discovery = item is None
+                        if item is None:
+                            item = ProviderProductDiscovery(
                                 provider_id=provider_id,
+                                product_family_id=family.id,
                                 provider_package_identifier=candidate.package_identifier,
+                                provider_package_name=candidate.package_name,
+                                service_mode=candidate.service_mode,
+                                source_metadata="{}",
+                                first_seen_at=now,
+                                last_seen_at=now,
                             )
-                            is_new_variant = True
-                        else:
-                            variant.product_id = product.id
 
-                        variant.provider_package_name = candidate.package_name
-                        variant.provider_service_identifier = candidate.provider_service_identifier
-                        variant.provider_network_identifier = candidate.provider_network_identifier
-                        variant.provider_category_metadata = json.dumps(
+                        item.provider_package_name = candidate.package_name
+                        item.provider_service_identifier = candidate.provider_service_identifier
+                        item.provider_network_identifier = candidate.provider_network_identifier
+                        item.network_identifier = candidate.network_identifier
+                        item.service_mode = candidate.service_mode
+                        item.currency = candidate.currency
+                        item.denomination = candidate.denomination
+                        item.validity_days = candidate.validity_days
+                        item.card_country = candidate.card_country
+                        item.card_format = candidate.card_format
+                        item.source_metadata = json.dumps(
                             candidate.metadata,
                             sort_keys=True,
                             separators=(",", ":"),
                             default=str,
                         )
-                        variant.is_available = candidate.is_available
-                        variant.last_synced_at = now
-                        variant.sync_status = "succeeded" if candidate.is_available else "unavailable"
-                        variant.sync_error = None
-                        if is_new_variant:
-                            await self.repository.add(variant)
+                        item.last_seen_at = now
+                        if is_new_discovery:
+                            item.status = "awaiting_review"
+                        if item.status != "rejected":
+                            item.is_available = candidate.is_available
+
+                        if variant is not None and item.status == "awaiting_review":
+                            # Preserve pre-existing provider mappings instead of creating duplicates.
+                            item.status = "mapped"
+                            item.mapped_product_id = variant.product_id
+
+                        if item.status == "mapped" and item.mapped_product_id is not None:
+                            product = await self.repository.get_product(item.mapped_product_id)
+                            if product is None or product.family_id != family.id:
+                                raise CatalogueSyncError("existing provider mapping points to an incompatible product")
+                            if variant is None:
+                                variant = ProviderProductVariant(
+                                    product_id=product.id,
+                                    provider_id=provider_id,
+                                    provider_package_identifier=candidate.package_identifier,
+                                )
+                                await self.repository.add(variant)
+                            else:
+                                variant.product_id = product.id
+                            variant.provider_package_name = candidate.package_name
+                            variant.provider_service_identifier = candidate.provider_service_identifier
+                            variant.provider_network_identifier = candidate.provider_network_identifier
+                            variant.provider_category_metadata = item.source_metadata
+                            variant.is_available = item.is_available and item.status == "mapped"
+                            variant.last_synced_at = now
+                            variant.sync_status = "succeeded" if variant.is_available else "unavailable"
+                            variant.sync_error = None
+                            if variant.id is not None:
+                                await self.repository.save(variant)
+
+                        if is_new_discovery:
+                            await self.repository.add(item)
                         else:
-                            await self.repository.save(variant)
+                            await self.repository.save(item)
                     seen_identifiers.add(candidate.package_identifier)
-                    if is_new_variant:
+                    if is_new_discovery:
                         added_count += 1
                     else:
                         updated_count += 1
@@ -1024,6 +1097,22 @@ class CatalogueSyncService:
 
             complete = not discovery.errors
             if complete and discovery.reconcile_scope:
+                existing_discoveries = await self.repository.list_discoveries_for_provider_family(
+                    provider_id=provider_id,
+                    family_id=family_id,
+                )
+                for item in existing_discoveries:
+                    if item.provider_package_identifier in seen_identifiers or not item.is_available:
+                        continue
+                    if discovery.network_scope is not None and (
+                        (item.provider_network_identifier or "").casefold()
+                        != discovery.network_scope.casefold()
+                    ):
+                        continue
+                    item.is_available = False
+                    await self.repository.save(item)
+                    if item.status != "mapped":
+                        deactivated_count += 1
                 existing_variants = await self.repository.list_variants_for_provider_family(
                     provider_id=provider_id,
                     family_id=family_id,
@@ -1049,24 +1138,42 @@ class CatalogueSyncService:
             run.completed_at = datetime.now(timezone.utc)
             if not added_count and not updated_count:
                 run.status = "failed"
+                run.failure_code = "empty_catalogue"
                 discovery.errors.append("no catalogue items were persisted")
             elif discovery.errors:
                 run.status = "succeeded_with_errors"
+                run.failure_code = None
             else:
                 run.status = "succeeded"
+                run.failure_code = None
             run.error_summary = self._summarize_errors(discovery.errors)
             await self.repository.save(run)
         return run
 
-    async def _finish_failed(self, run_id: UUID, error_summary: str) -> CatalogSyncRun:
+    async def _finish_failed(
+        self,
+        run_id: UUID,
+        error_summary: str,
+        *,
+        failure_code: str | None = None,
+    ) -> CatalogSyncRun:
         async with self.session.begin():
             run = await self.session.get(CatalogSyncRun, run_id)
             if run is None:
                 raise CatalogueSyncError("catalogue sync run disappeared before completion")
             run.status = "failed"
+            run.failure_code = failure_code
             run.completed_at = datetime.now(timezone.utc)
             run.error_summary = error_summary
             return await self.repository.save(run)
+
+    def _default_provider_configuration_ready(self, provider_key: str) -> bool:
+        if provider_key == "sogo":
+            if not self._uses_default_sogo_provider:
+                return True
+        elif not self._uses_default_provider_manager:
+            return True
+        return runtime_configuration_status(provider_key)["runtime_configuration_ready"]
 
     @staticmethod
     def _safe_error(operation: str, error: Exception) -> str:

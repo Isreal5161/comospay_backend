@@ -14,6 +14,7 @@ from app.models.wallet import Wallet
 from app.integrations.airtime.manager import ProviderManager
 from app.repositories.transaction_repository import TransactionRepository
 from app.services.provider_acquisition_cost_service import ProviderCostSnapshotService
+from app.services.catalogue_purchase_service import CataloguePurchaseError, CataloguePurchaseService
 from app.repositories.user_repository import UserRepository
 from app.services.ledger_service import LedgerService
 from app.services.provider_service import ProviderService
@@ -35,6 +36,7 @@ class DataPurchaseService:
         user_repository: UserRepository,
         ledger_service: LedgerService | None = None,
         cost_snapshot_service: ProviderCostSnapshotService | None = None,
+        catalogue_purchase_service: CataloguePurchaseService | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.wallet_service = wallet_service
@@ -44,6 +46,7 @@ class DataPurchaseService:
         self.user_repository = user_repository
         self.ledger_service = ledger_service
         self.cost_snapshot_service = cost_snapshot_service
+        self.catalogue_purchase_service = catalogue_purchase_service
         self.logger = logger or logging.getLogger(__name__)
 
     async def purchase_data(
@@ -51,7 +54,8 @@ class DataPurchaseService:
         *,
         user_id: UUID,
         phone_number: str,
-        amount: Decimal | float | int,
+        amount: Decimal | float | int = Decimal("0"),
+        quote_reference: str | None = None,
         transaction_pin: str,
         network: str | None = None,
         plan_id: str | None = None,
@@ -65,14 +69,10 @@ class DataPurchaseService:
     ) -> dict[str, Any]:
         """Create a pending data purchase, debit the wallet, and dispatch it to the provider."""
         amount_value = self._normalize_amount(amount)
-        self._validate_purchase_request(
-            user_id=user_id,
-            phone_number=phone_number,
-            amount=amount_value,
-            transaction_pin=transaction_pin,
-            network=network,
-            bundle_code=bundle_code,
-        )
+        if not quote_reference:
+            raise ValidationException("A customer catalogue quote is required for data purchases.")
+        if self.catalogue_purchase_service is None:
+            raise ValidationException("Customer catalogue purchasing is unavailable.")
         request_metadata = self._parse_metadata(metadata_payload)
         service_variant = str(request_metadata.get("service_variant") or "").strip().lower()
         if service_variant in {"awoof", "awoof_data"}:
@@ -97,6 +97,50 @@ class DataPurchaseService:
             wallet = await self._wallet_repository().get_by_id_for_update(wallet.id)
             if wallet is None or wallet.user_id != user_id:
                 raise ValidationException("Wallet was not found.")
+            await self.wallet_service.verify_transaction_pin(user_id=user_id, pin=transaction_pin)
+            catalogue_metadata: dict[str, Any] | None = None
+            if quote_reference is not None and self.catalogue_purchase_service is not None:
+                try:
+                    selection = await self.catalogue_purchase_service.consume_quote(
+                        customer_id=user_id,
+                        quote_reference=quote_reference,
+                        transaction_reference=reference,
+                        transaction_type="data_purchase",
+                    )
+                except CataloguePurchaseError as exc:
+                    raise ValidationException(str(exc)) from exc
+                amount_value = selection.amount
+                currency = selection.currency
+                provider_name = selection.provider.code or selection.provider.name
+                network = (
+                    selection.variant.provider_network_identifier
+                    or selection.variant.provider_service_identifier
+                    or selection.product.network_identifier
+                )
+                bundle_code = selection.provider_package_code
+                catalogue_metadata = {
+                    "quote_reference": selection.quote_reference,
+                    "product_id": str(selection.product.id),
+                    "product_code": selection.product_code,
+                    "selling_price_id": str(selection.selling_price_id),
+                    "price_revision": selection.price_revision,
+                    "variant_id": str(selection.variant.id),
+                    "provider_code": provider_name,
+                    "provider_package_identifier": selection.variant.provider_package_identifier,
+                    "provider_package_code": bundle_code,
+                    "provider_service_identifier": selection.variant.provider_service_identifier,
+                    "provider_network_identifier": network,
+                    "fulfilment_amount": str(selection.fulfilment_amount),
+                }
+            self._validate_purchase_request(
+                user_id=user_id,
+                phone_number=phone_number,
+                amount=amount_value,
+                transaction_pin=transaction_pin,
+                network=network,
+                bundle_code=bundle_code,
+                catalogue_quote=True,
+            )
             await self._ensure_no_duplicate_purchase(
                 user_id=user_id,
                 amount=amount_value,
@@ -104,7 +148,6 @@ class DataPurchaseService:
                 network=network,
                 bundle_code=bundle_code,
             )
-            await self.wallet_service.verify_transaction_pin(user_id=user_id, pin=transaction_pin)
             if wallet.is_frozen or wallet.is_suspended or not wallet.is_active:
                 raise WalletException("Wallet is not active for data purchase.")
             if wallet.available_balance < amount_value:
@@ -135,6 +178,7 @@ class DataPurchaseService:
                             if request_metadata.get("service_variant") == "awoof"
                             else {}
                         ),
+                        **({"catalogue_purchase": catalogue_metadata} if catalogue_metadata else {}),
                     }
                 ),
             )
@@ -171,6 +215,13 @@ class DataPurchaseService:
             if resolved.status in {"succeeded", "completed", "settled"}:
                 return await self._build_response(resolved)
             metadata = self._parse_metadata(resolved.metadata_payload)
+            catalogue_purchase = metadata.get("catalogue_purchase")
+            fulfilment_amount = str(resolved.amount)
+            if isinstance(catalogue_purchase, dict):
+                provider_name = str(catalogue_purchase.get("provider_code") or "")
+                network = str(catalogue_purchase.get("provider_network_identifier") or "")
+                bundle_code = str(catalogue_purchase.get("provider_package_code") or "")
+                fulfilment_amount = str(catalogue_purchase.get("fulfilment_amount") or resolved.amount)
             if metadata.get("provider_attempted") is True:
                 raise PaymentException(
                     detail="Data provider outcome is pending reconciliation. Do not retry this purchase."
@@ -188,10 +239,11 @@ class DataPurchaseService:
             provider_response = self._normalize_provider_manager_response(
                 await self.provider_manager.execute(
                     operation="buy_data",
+                    preferred_provider=provider_name,
                     phone_number=self._extract_phone_number(resolved),
                     network=network or self._extract_network(resolved),
                     bundle_code=bundle_code or self._extract_bundle_code(resolved),
-                    amount=str(resolved.amount),
+                    amount=fulfilment_amount,
                     reference=resolved.reference,
                 )
             )
@@ -529,6 +581,7 @@ class DataPurchaseService:
         phone_number: str,
         network: str | None,
         bundle_code: str | None,
+        catalogue_quote: bool = False,
     ) -> None:
         query = (
             select(Transaction)
@@ -590,6 +643,7 @@ class DataPurchaseService:
         transaction_pin: str,
         network: str | None,
         bundle_code: str | None,
+        catalogue_quote: bool = False,
     ) -> None:
         if user_id is None:
             raise ValidationException("User ID is required.")
@@ -599,9 +653,9 @@ class DataPurchaseService:
             raise ValidationException("Data amount must be greater than zero.")
         if not transaction_pin or not isinstance(transaction_pin, str) or not transaction_pin.strip():
             raise ValidationException("Transaction PIN is required.")
-        if not network or not isinstance(network, str) or not network.strip():
+        if not catalogue_quote and (not network or not isinstance(network, str) or not network.strip()):
             raise ValidationException("Network is required.")
-        if not bundle_code or not isinstance(bundle_code, str) or not bundle_code.strip():
+        if not catalogue_quote and (not bundle_code or not isinstance(bundle_code, str) or not bundle_code.strip()):
             raise ValidationException("Bundle code is required.")
 
     def _validate_provider_payload(self, payload: dict[str, Any]) -> None:

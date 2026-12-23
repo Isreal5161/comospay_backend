@@ -12,6 +12,7 @@ from app.models.wallet import Wallet
 from app.integrations.airtime.manager import ProviderManager
 from app.repositories.transaction_repository import TransactionRepository
 from app.services.provider_acquisition_cost_service import ProviderCostSnapshotService
+from app.services.catalogue_purchase_service import CataloguePurchaseError, CataloguePurchaseService
 from app.repositories.user_repository import UserRepository
 from app.repositories.wallet_repository import WalletRepository
 from app.services.ledger_service import LedgerService
@@ -35,6 +36,7 @@ class ElectricityPurchaseService:
         wallet_repository: WalletRepository,
         ledger_service: LedgerService | None = None,
         cost_snapshot_service: ProviderCostSnapshotService | None = None,
+        catalogue_purchase_service: CataloguePurchaseService | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.wallet_service = wallet_service
@@ -45,6 +47,7 @@ class ElectricityPurchaseService:
         self.wallet_repository = wallet_repository
         self.ledger_service = ledger_service
         self.cost_snapshot_service = cost_snapshot_service
+        self.catalogue_purchase_service = catalogue_purchase_service
         self.logger = logger or logging.getLogger(__name__)
 
     async def purchase_electricity(
@@ -52,8 +55,9 @@ class ElectricityPurchaseService:
         *,
         user_id: UUID,
         meter_number: str,
-        disco: str,
-        amount: Decimal | float | int,
+        disco: str = "",
+        amount: Decimal | float | int = Decimal("0"),
+        quote_reference: str | None = None,
         transaction_pin: str,
         meter_type: str | None = None,
         customer_name: str | None = None,
@@ -66,13 +70,10 @@ class ElectricityPurchaseService:
     ) -> dict[str, Any]:
         """Create a new electricity purchase, debit the wallet, and dispatch it through provider orchestration."""
         amount_value = self._normalize_amount(amount)
-        self._validate_purchase_request(
-            user_id=user_id,
-            meter_number=meter_number,
-            disco=disco,
-            amount=amount_value,
-            transaction_pin=transaction_pin,
-        )
+        if not quote_reference:
+            raise ValidationException("A customer catalogue quote is required for electricity purchases.")
+        if self.catalogue_purchase_service is None:
+            raise ValidationException("Customer catalogue purchasing is unavailable.")
 
         reference = self.generate_reference()
         self.logger.info(
@@ -90,6 +91,52 @@ class ElectricityPurchaseService:
             await self._ensure_user_exists(user_id)
             wallet = await self._resolve_wallet(user_id=user_id, wallet_id=wallet_id)
             await self.wallet_service.verify_transaction_pin(user_id=user_id, pin=transaction_pin)
+            catalogue_metadata: dict[str, Any] | None = None
+            if quote_reference is not None and self.catalogue_purchase_service is not None:
+                try:
+                    selection = await self.catalogue_purchase_service.consume_quote(
+                        customer_id=user_id,
+                        quote_reference=quote_reference,
+                        transaction_reference=reference,
+                        transaction_type="electricity_purchase",
+                    )
+                except CataloguePurchaseError as exc:
+                    raise ValidationException(str(exc)) from exc
+                amount_value = selection.amount
+                currency = selection.currency
+                provider_name = selection.provider.code or selection.provider.name
+                disco = (
+                    selection.variant.provider_network_identifier
+                    or selection.variant.provider_service_identifier
+                    or selection.product.network_identifier
+                    or ""
+                )
+                meter_type = selection.product.meter_type or meter_type
+                catalogue_metadata = {
+                    "quote_reference": selection.quote_reference,
+                    "product_id": str(selection.product.id),
+                    "product_code": selection.product_code,
+                    "selling_price_id": str(selection.selling_price_id),
+                    "price_revision": selection.price_revision,
+                    "variant_id": str(selection.variant.id),
+                    "provider_code": provider_name,
+                    "provider_package_identifier": selection.variant.provider_package_identifier,
+                    "provider_service_identifier": selection.variant.provider_service_identifier,
+                    "provider_network_identifier": disco,
+                    "fulfilment_amount": str(selection.fulfilment_amount),
+                }
+            self._validate_purchase_request(
+                user_id=user_id,
+                meter_number=meter_number,
+                disco=disco,
+                amount=amount_value,
+                transaction_pin=transaction_pin,
+                catalogue_quote=True,
+            )
+            if self.wallet_repository is not None:
+                wallet = await self.wallet_repository.get_by_id_for_update(wallet.id)
+                if wallet is None or wallet.user_id != user_id:
+                    raise ValidationException("Wallet was not found.")
             balance = await self._get_wallet_balance(wallet_id=wallet.id)
             if balance < amount_value:
                 raise WalletException("Insufficient wallet balance for electricity purchase.")
@@ -114,6 +161,7 @@ class ElectricityPurchaseService:
                         "meter_type": meter_type,
                         "customer_name": customer_name,
                         "wallet_id": str(wallet.id),
+                        **({"catalogue_purchase": catalogue_metadata} if catalogue_metadata else {}),
                     }
                 ),
             )
@@ -147,6 +195,11 @@ class ElectricityPurchaseService:
             if resolved.status in {"succeeded", "completed", "settled"}:
                 return await self._build_response(resolved)
             metadata = self._parse_metadata(resolved.metadata_payload)
+            catalogue_purchase = metadata.get("catalogue_purchase")
+            fulfilment_amount = str(resolved.amount)
+            if isinstance(catalogue_purchase, dict):
+                provider_name = str(catalogue_purchase.get("provider_code") or "")
+                fulfilment_amount = str(catalogue_purchase.get("fulfilment_amount") or resolved.amount)
             if metadata.get("provider_attempted") is True:
                 raise PaymentException(
                     detail="Electricity provider outcome is pending reconciliation. Do not retry this purchase."
@@ -164,9 +217,10 @@ class ElectricityPurchaseService:
             provider_response = self._normalize_provider_manager_response(
                 await self.provider_manager.execute(
                     operation="purchase_electricity",
+                    preferred_provider=provider_name,
                     meter_number=self._extract_meter_number(resolved),
                     provider=self._extract_disco(resolved),
-                    amount=str(resolved.amount),
+                    amount=fulfilment_amount,
                     reference=resolved.reference,
                 )
             )
@@ -500,12 +554,21 @@ class ElectricityPurchaseService:
             raise ValidationException("Electricity purchase reference was not found.")
         return resolved
 
-    def _validate_purchase_request(self, *, user_id: UUID, meter_number: str, disco: str, amount: Decimal, transaction_pin: str) -> None:
+    def _validate_purchase_request(
+        self,
+        *,
+        user_id: UUID,
+        meter_number: str,
+        disco: str,
+        amount: Decimal,
+        transaction_pin: str,
+        catalogue_quote: bool = False,
+    ) -> None:
         if user_id is None:
             raise ValidationException("User is required.")
         if not meter_number or not isinstance(meter_number, str) or not meter_number.strip():
             raise ValidationException("Meter number is required.")
-        if not disco or not isinstance(disco, str) or not disco.strip():
+        if not catalogue_quote and (not disco or not isinstance(disco, str) or not disco.strip()):
             raise ValidationException("Distribution company is required.")
         if amount <= 0:
             raise ValidationException("Amount must be greater than zero.")

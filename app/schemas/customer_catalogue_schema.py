@@ -97,6 +97,7 @@ class QuoteResponse(BaseModel):
     face_value_currency: str | None
     card_type: str | None
     country: str | None
-    status: Literal["active", "expired"]
+    status: Literal["active", "expired", "consumed"]
     created_at: datetime
     expires_at: datetime
+    consumed_at: datetime | None = None

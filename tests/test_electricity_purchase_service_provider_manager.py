@@ -13,6 +13,53 @@ from app.services.electricity.purchase import ElectricityPurchaseService
 from app.utils.exceptions import PaymentException
 
 
+class FakeCataloguePurchaseService:
+    def __init__(self, amount: Decimal, disco: str) -> None:
+        self.amount = amount
+        self.disco = disco
+
+    async def consume_quote(self, **kwargs):
+        provider = SimpleNamespace(id=uuid4(), code="aidapay", name="AidaPay", is_active=True)
+        variant = SimpleNamespace(
+            id=uuid4(),
+            provider=provider,
+            provider_network_identifier=self.disco,
+            provider_service_identifier=self.disco,
+            provider_package_identifier=f"electricity-{self.disco}",
+        )
+        product = SimpleNamespace(id=uuid4(), network_identifier=self.disco, denomination=self.amount, meter_type="prepaid")
+        return SimpleNamespace(
+            quote_reference=kwargs["quote_reference"],
+            amount=self.amount,
+            fulfilment_amount=self.amount,
+            currency="NGN",
+            selling_price_id=uuid4(),
+            price_revision=1,
+            product_code="ELECTRICITY",
+            product=product,
+            variant=variant,
+            provider=provider,
+            provider_package_code=f"electricity-{self.disco}",
+        )
+
+
+@pytest.fixture(autouse=True)
+def catalogue_quote_for_legacy_purchase_tests(monkeypatch):
+    original = ElectricityPurchaseService.purchase_electricity
+
+    async def quoted_purchase(self, *args, **kwargs):
+        amount = kwargs.get("amount", Decimal("0"))
+        kwargs["quote_reference"] = "QTE_TEST"
+        kwargs["amount"] = amount
+        self.catalogue_purchase_service = FakeCataloguePurchaseService(
+            amount=Decimal(str(amount)),
+            disco=kwargs.get("disco") or "",
+        )
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ElectricityPurchaseService, "purchase_electricity", quoted_purchase)
+
+
 class FakeWalletRepository:
     def __init__(self) -> None:
         self.wallet = SimpleNamespace(
@@ -235,10 +282,11 @@ async def test_electricity_purchase_service_processes_existing_transaction_with_
 
     result = await service.process_electricity_purchase(
         transaction=transaction,
-        provider_name="requested-provider",
+        provider_name="aidapay",
     )
 
     assert provider_manager.calls[0]["operation"] == "purchase_electricity"
+    assert provider_manager.calls[0]["preferred_provider"] == "aidapay"
     assert provider_manager.calls[0]["provider"] == "EKEDC"
     assert result["provider"] == "aidapay"
     assert transaction.provider_name == "aidapay"

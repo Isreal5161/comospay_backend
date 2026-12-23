@@ -21,6 +21,7 @@ from app.controllers.electricity_controller import (
 )
 from app.routes.notification_routes import build_notification_service
 from app.repositories.ledger_repository import LedgerRepository
+from app.repositories.catalogue_repository import CatalogueRepository
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.repositories.provider_repository import ProviderRepository
 from app.repositories.system_settings_repository import SystemSettingsRepository
@@ -34,6 +35,7 @@ from app.services.electricity.reconciliation import ElectricityReconciliationSer
 from app.services.electricity.validation import ElectricityValidationService
 from app.services.provider_acquisition_cost_service import ProviderCostSnapshotService
 from app.services.electricity_service import ElectricityService
+from app.services.catalogue_purchase_service import CataloguePurchaseService
 from app.services.ledger_service import LedgerService
 from app.services.provider.failover import ProviderFailoverService
 from app.services.provider.health import ProviderHealthService
@@ -102,6 +104,7 @@ async def get_electricity_service(session: AsyncSession = Depends(get_db)) -> El
         cost_snapshot_service=ProviderCostSnapshotService(
             ProviderAcquisitionCostRepository(session=session)
         ),
+        catalogue_purchase_service=CataloguePurchaseService(CatalogueRepository(session)),
     )
     reconciliation_service = ElectricityReconciliationService(
         provider_service=provider_service,

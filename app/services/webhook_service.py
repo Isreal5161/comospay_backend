@@ -85,7 +85,11 @@ class WebhookService:
         accepted = await self.check_idempotency(event_id=event_id, provider_name=provider_name)
         if not accepted:
             return {"status": "duplicate", "provider_name": provider_name}
-        result = await self.giftcard_service.process_webhook(provider_name=provider_name, payload=payload)
+        try:
+            result = await self.giftcard_service.process_webhook(provider_name=provider_name, payload=payload)
+        except Exception:
+            await self.idempotency_service.clear_lock(event_id=event_id, provider_name=provider_name)
+            raise
         await self.idempotency_service.release_lock(event_id=event_id, provider_name=provider_name)
         return result
 

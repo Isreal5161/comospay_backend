@@ -81,6 +81,12 @@ class CustomerProduct(Base):
     card_country: Mapped[str | None] = mapped_column(String(100), nullable=True)
     card_format: Mapped[str | None] = mapped_column(String(50), nullable=True)
     display_metadata: Mapped[str | None] = mapped_column(Text, nullable=True)
+    catalogue_origin: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="admin_created",
+        server_default="legacy_unclassified",
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
@@ -190,6 +196,11 @@ class CustomerQuote(Base):
         CheckConstraint("price_revision >= 1", name="ck_customer_quotes_price_revision_positive"),
         CheckConstraint("status IN ('active', 'expired')", name="ck_customer_quotes_status"),
         CheckConstraint("expires_at > created_at", name="ck_customer_quotes_expiry"),
+        CheckConstraint(
+            "(consumed_at IS NULL AND purchase_transaction_reference IS NULL) OR "
+            "(consumed_at IS NOT NULL AND purchase_transaction_reference IS NOT NULL)",
+            name="ck_customer_quotes_consumption_pair",
+        ),
         CheckConstraint("face_value IS NULL OR face_value > 0", name="ck_customer_quotes_face_value_positive"),
         CheckConstraint(
             "face_value_currency IS NULL OR "
@@ -198,6 +209,7 @@ class CustomerQuote(Base):
         ),
         Index("ix_customer_quotes_customer_created", "customer_id", "created_at"),
         Index("ix_customer_quotes_status_expiry", "status", "expires_at"),
+        UniqueConstraint("purchase_transaction_reference", name="uq_customer_quotes_purchase_transaction"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4, index=True)
@@ -221,6 +233,8 @@ class CustomerQuote(Base):
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    purchase_transaction_reference: Mapped[str | None] = mapped_column(String(100), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
 
 
@@ -252,9 +266,153 @@ class CatalogSyncRun(Base):
     updated_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     deactivated_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
     initiated_by: Mapped[UUID | None] = mapped_column(ForeignKey("admins.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
     product_family: Mapped["ProductFamily | None"] = relationship(back_populates="sync_runs")
     provider: Mapped["Provider | None"] = relationship(back_populates="catalogue_sync_runs")
     initiator: Mapped["Admin | None"] = relationship(back_populates="catalogue_sync_runs")
+
+
+class ProviderProductDiscovery(Base):
+    __tablename__ = "provider_product_discoveries"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "provider_id",
+            "product_family_id",
+            "provider_package_identifier",
+            name="uq_provider_product_discovery_identity",
+        ),
+        CheckConstraint(
+            "status IN ('awaiting_review', 'mapped', 'rejected')",
+            name="ck_provider_product_discovery_status",
+        ),
+        Index(
+            "ix_provider_product_discovery_status_seen",
+            "status",
+            "last_seen_at",
+        ),
+        Index(
+            "ix_provider_product_discovery_provider_family",
+            "provider_id",
+            "product_family_id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    provider_id: Mapped[UUID] = mapped_column(ForeignKey("providers.id"), nullable=False)
+    product_family_id: Mapped[UUID] = mapped_column(ForeignKey("product_families.id"), nullable=False)
+    provider_package_identifier: Mapped[str] = mapped_column(String(255), nullable=False)
+    provider_package_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    provider_service_identifier: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    provider_network_identifier: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    network_identifier: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    service_mode: Mapped[str] = mapped_column(String(30), nullable=False)
+    currency: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    denomination: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    validity_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    card_country: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    card_format: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    source_metadata: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    is_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="awaiting_review", server_default="awaiting_review")
+    mapped_product_id: Mapped[UUID | None] = mapped_column(ForeignKey("customer_products.id"), nullable=True)
+    reviewed_by: Mapped[UUID | None] = mapped_column(ForeignKey("admins.id"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc), nullable=False)
+
+    provider: Mapped["Provider"] = relationship()
+    product_family: Mapped["ProductFamily"] = relationship()
+    mapped_product: Mapped["CustomerProduct | None"] = relationship()
+
+
+class CatalogueMappingEvent(Base):
+    __tablename__ = "catalogue_mapping_events"
+
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('mapped', 'remapped', 'rejected', 'reopened')",
+            name="ck_catalogue_mapping_event_action",
+        ),
+        Index("ix_catalogue_mapping_event_discovery_created", "discovery_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    discovery_id: Mapped[UUID] = mapped_column(
+        ForeignKey("provider_product_discoveries.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    previous_product_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("customer_products.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    new_product_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("customer_products.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    admin_id: Mapped[UUID] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+
+class ProviderProductCostObservation(Base):
+    __tablename__ = "provider_product_cost_observations"
+
+    __table_args__ = (
+        CheckConstraint(
+            "evidence_class IN ('VERIFIED_ACTUAL', 'VERIFIED_CONTRACTUAL', 'ADMIN_CONFIGURED', 'UNAVAILABLE')",
+            name="ck_provider_product_cost_evidence_class",
+        ),
+        CheckConstraint(
+            "(evidence_class = 'UNAVAILABLE' AND cost_amount IS NULL) OR "
+            "(evidence_class != 'UNAVAILABLE' AND cost_amount > 0)",
+            name="ck_provider_product_cost_amount",
+        ),
+        CheckConstraint(
+            "effective_until IS NULL OR effective_until > effective_from",
+            name="ck_provider_product_cost_effective_range",
+        ),
+        CheckConstraint(
+            "length(currency) = 3 AND currency = upper(currency)",
+            name="ck_provider_product_cost_currency",
+        ),
+        Index(
+            "ix_provider_product_cost_product_provider_effective",
+            "customer_product_id",
+            "provider_id",
+            "effective_from",
+        ),
+        Index(
+            "ix_provider_product_cost_variant_observed",
+            "provider_variant_id",
+            "observed_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    provider_id: Mapped[UUID] = mapped_column(ForeignKey("providers.id"), nullable=False)
+    provider_variant_id: Mapped[UUID | None] = mapped_column(ForeignKey("provider_product_variants.id"), nullable=True)
+    customer_product_id: Mapped[UUID] = mapped_column(ForeignKey("customer_products.id"), nullable=False)
+    service_category: Mapped[str] = mapped_column(String(50), nullable=False)
+    provider_product_identifier: Mapped[str] = mapped_column(String(255), nullable=False)
+    network_identifier: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    cost_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
+    evidence_class: Mapped[str] = mapped_column(String(30), nullable=False)
+    source_reference: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[UUID] = mapped_column(ForeignKey("admins.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
+
+    provider: Mapped["Provider"] = relationship()
+    variant: Mapped["ProviderProductVariant | None"] = relationship()
+    customer_product: Mapped["CustomerProduct"] = relationship()

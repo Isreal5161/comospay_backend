@@ -18,7 +18,7 @@ class SogoGiftCardProvider(GiftCardProvider):
     - get_exchange_rate() - Returns rates for a card/amount
     - verify_card() - Not supported in Phase 1
     - submit_card() - Not supported in Phase 1
-    - get_transaction_status() - Not supported in Phase 1
+    - get_transaction_status() - Uses the documented transaction lookup
     - health_check() - Returns provider status
     """
 
@@ -200,11 +200,69 @@ class SogoGiftCardProvider(GiftCardProvider):
         }
 
     async def get_transaction_status(self, *, provider_reference: str | None = None) -> dict[str, Any]:
-        """Retrieve the provider transaction status.
+        """Retrieve a gift-card transaction status from the supported Sogo lookup endpoint."""
+        reference = str(provider_reference or "").strip()
+        if not reference:
+            raise ValidationException("Sogo provider transaction reference is required.")
+        try:
+            response = await self.client.get_transaction_status(provider_reference=reference)
+        except Exception as exc:
+            self.logger.warning(
+                "sogo_transaction_status_lookup_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            raise SogoProviderUnavailableError("Failed to look up Sogo transaction status.") from exc
 
-        Not supported in Phase 1 of Sogo integration.
-        """
-        raise SogoProviderUnavailableError("Sogo transaction status lookup is not supported in this phase.")
+        if not isinstance(response, dict):
+            raise SogoProviderUnavailableError("Sogo transaction status response is malformed.")
+        data = response.get("data")
+        if not isinstance(data, dict):
+            raise SogoProviderUnavailableError("Sogo transaction status data is malformed.")
+
+        transaction = data.get("transaction")
+        status = data.get("status")
+        if status is None and isinstance(transaction, dict):
+            status = transaction.get("status")
+        if isinstance(status, dict):
+            status = status.get("value")
+        if not isinstance(status, str) or not status.strip():
+            raise SogoProviderUnavailableError("Sogo transaction status is missing.")
+
+        payout_amount = data.get("payout_amount") or data.get("net_amount")
+        if payout_amount is None and isinstance(transaction, dict):
+            payout_amount = transaction.get("net_amount")
+        if isinstance(payout_amount, dict):
+            raw_payout = payout_amount.get("raw")
+            payout_currency = payout_amount.get("currency")
+            amount = data.get("amount")
+            if not payout_currency and isinstance(amount, dict):
+                payout_currency = amount.get("currency")
+            if not payout_currency and isinstance(transaction, dict):
+                amount = transaction.get("amount")
+                if isinstance(amount, dict):
+                    payout_currency = amount.get("currency")
+        else:
+            raw_payout = payout_amount
+            payout_currency = data.get("currency")
+            amount = data.get("amount")
+            if not payout_currency and isinstance(amount, dict):
+                payout_currency = amount.get("currency")
+            if not payout_currency and isinstance(transaction, dict):
+                amount = transaction.get("amount")
+                if isinstance(amount, dict):
+                    payout_currency = amount.get("currency")
+
+        return {
+            "status": status,
+            "provider": "sogo",
+            "provider_reference": data.get("reference") or reference,
+            "provider_transaction_id": (
+                (transaction.get("id") if isinstance(transaction, dict) else None)
+                or data.get("id")
+            ),
+            "payout_amount": raw_payout,
+            "payout_currency": payout_currency,
+        }
 
     async def health_check(self) -> dict[str, Any]:
         """Return the provider health status.

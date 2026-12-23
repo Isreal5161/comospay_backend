@@ -10,6 +10,7 @@ from app.models.provider import Provider
 from app.services.provider.health import ProviderHealthService
 from app.services.provider.selector import ProviderSelector
 from app.utils.exceptions import ProviderException, ValidationException
+from app.utils.provider_identifiers import normalize_provider_identifier
 
 T = TypeVar("T")
 
@@ -45,6 +46,7 @@ class ProviderFailoverService:
         category: str,
         service_type: str | None = None,
         environment: str | None = None,
+        provider_identifier: str | None = None,
         use_cache: bool = True,
         retryable_errors: tuple[type[BaseException], ...] | None = None,
         timeout_enabled: bool = True,
@@ -57,6 +59,7 @@ class ProviderFailoverService:
             category=category,
             service_type=service_type,
             environment=environment,
+            provider_identifier=provider_identifier,
             use_cache=use_cache,
         )
         if not providers:
@@ -149,12 +152,19 @@ class ProviderFailoverService:
         category: str,
         service_type: str | None,
         environment: str | None,
+        provider_identifier: str | None,
         use_cache: bool,
     ) -> list[Provider]:
         providers = await self.selector.provider_repository.get_active_providers(
             category=category,
             service_type=service_type,
         )
+        if provider_identifier:
+            expected = normalize_provider_identifier(provider_identifier)
+            providers = [
+                provider for provider in providers
+                if normalize_provider_identifier(provider.code or provider.name) == expected
+            ]
         eligible = [provider for provider in providers if self.selector._is_eligible(provider, environment=environment)]
         ranked = sorted(eligible, key=self.selector._ranking_key, reverse=True)
         if not ranked:

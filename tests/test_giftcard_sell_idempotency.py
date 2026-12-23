@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from app.services.giftcard.trading import GiftCardTradingService
-from app.utils.exceptions import WalletException
+from app.utils.exceptions import ValidationException, WalletException
 
 
 class WalletRepository:
@@ -109,3 +109,146 @@ async def test_currency_mismatch_does_not_credit() -> None:
 
     assert wallet.available_balance == Decimal("1000000.00")
     assert transaction.credit_applied is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider_status", "expected_status"), [
+    ("pending", "pending"),
+    ("failed", "failed"),
+    ("cancelled", "failed"),
+    ("unknown-provider-status", None),
+])
+async def test_verified_unsuccessful_provider_status_does_not_credit(
+    provider_status: str,
+    expected_status: str | None,
+) -> None:
+    transaction = make_transaction()
+    transaction.status = "pending"
+    transaction.provider_name = "Sogo"
+    transaction.provider_reference = "SOGO-REF"
+    transaction.provider_transaction_id = None
+    transaction.external_reference = None
+    transaction.card_amount = Decimal("100.00")
+    transaction.card_currency = "USD"
+    transaction.category = "giftcard"
+    transaction.created_at = None
+    transaction.updated_at = None
+    transaction.description = "Gift card sale"
+
+    class Session:
+        def in_transaction(self):
+            return True
+
+    class LockedTransactionRepository(TransactionRepository):
+        session = Session()
+
+        async def get_by_reference(self, reference):
+            assert reference == transaction.reference
+            return transaction
+
+        async def get_by_reference_for_update(self, reference):
+            assert reference == transaction.reference
+            return transaction
+
+    service = make_service()
+    service.transaction_repository = LockedTransactionRepository()
+    wallet = make_wallet()
+
+    async def unexpected_wallet_lookup(*args, **kwargs):
+        raise AssertionError("an unsuccessful provider status must not credit the wallet")
+
+    service._get_wallet_for_transaction = unexpected_wallet_lookup
+
+    if expected_status is None:
+        with pytest.raises(ValidationException, match="status is not recognized"):
+            await service.process_verified_provider_status(
+                reference=transaction.reference,
+                provider_response={
+                    "status": provider_status,
+                    "provider": "Sogo",
+                    "provider_reference": "SOGO-REF",
+                    "payout_amount": "125000",
+                    "payout_currency": "NGN",
+                },
+                provider_name="sogo",
+            )
+        assert transaction.status == "pending"
+    else:
+        result = await service.process_verified_provider_status(
+            reference=transaction.reference,
+            provider_response={
+                "status": provider_status,
+                "provider": "Sogo",
+                "provider_reference": "SOGO-REF",
+                "payout_amount": "125000",
+                "payout_currency": "NGN",
+            },
+            provider_name="sogo",
+        )
+        assert result["status"] == expected_status
+    assert transaction.credit_applied is False
+    assert wallet.available_balance == Decimal("1000000.00")
+
+
+@pytest.mark.asyncio
+async def test_verified_completed_provider_status_credits_once() -> None:
+    transaction = make_transaction()
+    transaction.status = "pending"
+    transaction.provider_name = "Sogo"
+    transaction.provider_reference = "SOGO-REF"
+    transaction.provider_transaction_id = None
+    transaction.external_reference = None
+    transaction.card_amount = Decimal("100.00")
+    transaction.card_currency = "USD"
+    transaction.category = "giftcard"
+    transaction.created_at = None
+    transaction.updated_at = None
+    transaction.description = "Gift card sale"
+    wallet = make_wallet()
+
+    class Session:
+        def in_transaction(self):
+            return True
+
+    class LockedTransactionRepository(TransactionRepository):
+        session = Session()
+
+        async def get_by_reference(self, reference):
+            assert reference == transaction.reference
+            return transaction
+
+        async def get_by_reference_for_update(self, reference):
+            assert reference == transaction.reference
+            return transaction
+
+    service = make_service()
+    service.transaction_repository = LockedTransactionRepository()
+
+    async def get_wallet(_transaction, *, for_update=False):
+        assert for_update is True
+        return wallet
+
+    service._get_wallet_for_transaction = get_wallet
+    verified_response = {
+        "status": "completed",
+        "provider": "Sogo",
+        "provider_reference": "SOGO-REF",
+        "payout_amount": "125000",
+        "payout_currency": "NGN",
+    }
+
+    await service.process_verified_provider_status(
+        reference=transaction.reference,
+        provider_response=verified_response,
+        provider_name="sogo",
+    )
+    await service.process_verified_provider_status(
+        reference=transaction.reference,
+        provider_response=verified_response,
+        provider_name="sogo",
+    )
+
+    assert wallet.available_balance == Decimal("1125000.00")
+    assert wallet.ledger_balance == Decimal("1125000.00")
+    assert transaction.credit_applied is True
+    assert transaction.credited_amount == Decimal("125000")

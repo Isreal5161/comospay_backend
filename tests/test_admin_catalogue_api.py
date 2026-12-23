@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -15,14 +15,26 @@ from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
 from app.integrations.airtime.exceptions import NoProviderAvailableError
-from app.models import Admin, CatalogSyncRun, CustomerProduct, CustomerSellingPrice, ProductFamily, Provider
+from app.models import (
+    Admin,
+    CatalogueMappingEvent,
+    CatalogSyncRun,
+    CustomerProduct,
+    CustomerSellingPrice,
+    ProductFamily,
+    Provider,
+    ProviderProductCostObservation,
+    ProviderProductDiscovery,
+)
 from app.models.audit_log import AuditLog
 from app.models.provider_acquisition_cost import ProviderAcquisitionCost, ProviderCostSnapshot
 from app.models.catalogue import ProviderProductVariant
 from app.middleware.admin_middleware import AdminMiddleware
 from app.middleware.auth_middleware import AuthMiddleware
+from app.repositories.admin_repository import AdminRepository
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.catalogue_repository import CatalogueRepository
+from app.repositories.provider_repository import ProviderRepository
 from app.schemas.catalogue_admin_schema import (
     CatalogueSyncRequest,
     ProductCreate,
@@ -31,12 +43,15 @@ from app.schemas.catalogue_admin_schema import (
     ProductUpdate,
     SellingPriceCreate,
 )
+from app.schemas.provider_schema import ProviderCreate
 from app.services.admin.catalogue import CatalogueAdministrationService
+from app.services.admin.providers import ProviderAdministrationService
 from app.services.catalogue_service import CustomerSellingPriceService
 from app.services.catalogue_sync_service import CatalogueSyncService
 from app.services.auth.session_service import SessionService
 from app.services.auth.token_service import TokenService
 from app.routes import admin_routes
+from app.utils.exceptions import ValidationException
 
 
 @pytest_asyncio.fixture
@@ -58,6 +73,9 @@ async def catalogue_admin_session():
                     ProviderProductVariant.__table__,
                     CustomerSellingPrice.__table__,
                     CatalogSyncRun.__table__,
+                    ProviderProductDiscovery.__table__,
+                    CatalogueMappingEvent.__table__,
+                    ProviderProductCostObservation.__table__,
                     ProviderAcquisitionCost.__table__,
                     ProviderCostSnapshot.__table__,
                     AuditLog.__table__,
@@ -104,6 +122,191 @@ async def _seed_admin(session) -> Admin:
     await session.flush()
     await session.commit()
     return admin
+
+
+@pytest.mark.asyncio
+async def test_provider_setup_resolves_missing_and_legacy_identities_without_exposing_credentials(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    admin_id = admin.id
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    before = await service.list_provider_setup()
+    initial = {provider["code"]: provider for provider in before["items"]}
+    assert initial["aidapay"]["id"] is None
+    assert initial["aidapay"]["status"] == "not_configured"
+    assert initial["aidapay"]["category"] is None
+    assert initial["aidapay"]["environment"] is None
+    assert initial["vtugate"]["id"] is None
+    await catalogue_admin_session.commit()
+
+    aidapay = await service.create_provider_identity(
+        admin_id=admin_id,
+        payload=ProviderCreate(name="AidaPay", code="aidapay", category="airtime"),
+    )
+    vtugate = await service.create_provider_identity(
+        admin_id=admin_id,
+        payload=ProviderCreate(name="VTUGate", code="vtugate", category="airtime"),
+    )
+    assert aidapay["code"] == "aidapay"
+    assert aidapay["id"] is not None
+    assert aidapay["category"] == "airtime"
+    assert aidapay["environment"] == "production"
+    assert aidapay["status"] == "inactive"
+    assert aidapay["is_active"] is False
+    assert vtugate["code"] == "vtugate"
+    assert vtugate["status"] == "inactive"
+    assert vtugate["is_active"] is False
+    assert aidapay["runtime_configuration_ready"] is False
+    assert set(aidapay["missing_configuration"]) == {
+        "AIDAPAY_API_KEY",
+        "AIDAPAY_BASE_URL",
+        "AIDAPAY_ACCOUNT_PIN",
+    }
+
+    with pytest.raises(ValidationException) as duplicate:
+        await service.create_provider_identity(
+            admin_id=admin_id,
+            payload=ProviderCreate(name="AidaPay", code="aidapay", category="airtime"),
+        )
+    assert duplicate.value.error_code == "PROVIDER_ALREADY_REGISTERED"
+
+    with pytest.raises(ValidationException) as unsupported_category:
+        await service.create_provider_identity(
+            admin_id=admin_id,
+            payload=ProviderCreate(name="AidaPay", code="aidapay", category="gift_cards"),
+        )
+    assert unsupported_category.value.error_code == "PROVIDER_CATEGORY_UNSUPPORTED"
+
+    persisted_aidapay = await ProviderRepository(catalogue_admin_session).get_provider_by_id(
+        UUID(aidapay["id"])
+    )
+    assert persisted_aidapay is not None
+    persisted_aidapay.base_url = "https://test-only.invalid"
+    persisted_aidapay.credential_ref = "TEST_ONLY_SECRET_SENTINEL"
+    persisted_aidapay.metadata_payload = "TEST_ONLY_METADATA_SENTINEL"
+
+    clubconnect = Provider(
+        code="clubconnect",
+        name="ClubKonnect",
+        category="data",
+        status="inactive",
+        is_active=False,
+    )
+    catalogue_admin_session.add(clubconnect)
+    await catalogue_admin_session.commit()
+    setup = await service.list_provider_setup()
+    await catalogue_admin_session.commit()
+    by_code = {provider["code"]: provider for provider in setup["items"]}
+    assert by_code["clubconnect"]["name"] == "ClubKonnect"
+    assert by_code["clubconnect"]["id"] == str(clubconnect.id)
+    assert by_code["clubconnect"]["category"] == "data"
+    assert by_code["clubconnect"]["environment"] == "production"
+    serialized_setup = json.dumps(setup)
+    assert "TEST_ONLY_SECRET_SENTINEL" not in serialized_setup
+    assert "TEST_ONLY_METADATA_SENTINEL" not in serialized_setup
+
+
+@pytest.mark.asyncio
+async def test_provider_product_comparison_preserves_nullable_and_populated_cost_fields(
+    catalogue_admin_session,
+    catalogue_admin_service,
+):
+    family = ProductFamily(code="data", name="Data", is_active=True)
+    product = CustomerProduct(
+        family=family,
+        code="data-cost-comparison",
+        name="Data cost comparison",
+        currency="NGN",
+        service_mode="fixed_package",
+        is_active=True,
+    )
+    unavailable_provider = Provider(
+        code="unavailable-cost",
+        name="Unavailable Cost",
+        category="data",
+        status="active",
+        is_active=True,
+    )
+    legacy_provider = Provider(
+        code="legacy-cost",
+        name="Legacy Cost",
+        category="data",
+        status="active",
+        is_active=True,
+    )
+    unavailable_variant = ProviderProductVariant(
+        product=product,
+        provider=unavailable_provider,
+        provider_package_identifier="unavailable-package",
+        is_available=True,
+        sync_status="succeeded",
+    )
+    legacy_variant = ProviderProductVariant(
+        product=product,
+        provider=legacy_provider,
+        provider_package_identifier="legacy-package",
+        is_available=True,
+        sync_status="succeeded",
+    )
+    admin = await _seed_admin(catalogue_admin_session)
+    now = datetime.now(timezone.utc)
+    catalogue_admin_session.add_all([
+        family,
+        product,
+        unavailable_provider,
+        legacy_provider,
+        unavailable_variant,
+        legacy_variant,
+    ])
+    await catalogue_admin_session.flush()
+    catalogue_admin_session.add_all([
+        ProviderProductCostObservation(
+            provider_id=unavailable_provider.id,
+            provider_variant_id=unavailable_variant.id,
+            customer_product_id=product.id,
+            service_category="data",
+            provider_product_identifier="unavailable-package",
+            currency="NGN",
+            cost_amount=None,
+            evidence_class="UNAVAILABLE",
+            source_reference=None,
+            effective_from=now - timedelta(days=1),
+            observed_at=now,
+            created_by=admin.id,
+        ),
+        ProviderProductCostObservation(
+            provider_id=legacy_provider.id,
+            provider_variant_id=legacy_variant.id,
+            customer_product_id=product.id,
+            service_category="data",
+            provider_product_identifier="legacy-package",
+            currency="NGN",
+            cost_amount=Decimal("125.00"),
+            evidence_class="ADMIN_CONFIGURED",
+            source_reference=None,
+            effective_from=now - timedelta(days=1),
+            observed_at=now,
+            created_by=admin.id,
+        ),
+    ])
+    await catalogue_admin_session.commit()
+
+    comparison = await catalogue_admin_service.provider_product_comparison(product.id)
+    by_variant = {item["variant_id"]: item for item in comparison["providers"]}
+    unavailable = by_variant[str(unavailable_variant.id)]["cost"]
+    legacy = by_variant[str(legacy_variant.id)]["cost"]
+    assert unavailable["amount"] is None
+    assert unavailable["evidence_class"] == "UNAVAILABLE"
+    assert unavailable["source_reference"] is None
+    assert legacy["amount"] == "125.0000"
+    assert legacy["evidence_class"] == "ADMIN_CONFIGURED"
+    assert legacy["source_reference"] is None
 
 
 @pytest.mark.asyncio
@@ -621,6 +824,23 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
                 "effective_until": invalid_at,
             },
         )
+        cost_observation_payload = {
+            "variant_id": str(uuid4()),
+            "amount": "100.00",
+            "currency": "NGN",
+            "source_reference": "test-evidence-reference",
+            "effective_from": datetime.now(timezone.utc).isoformat(),
+        }
+        read_only_cost_observation = await client.post(
+            f"/admin/catalogue/products/{product_id}/provider-cost-observations",
+            headers={"Authorization": "Bearer auditor-token"},
+            json=cost_observation_payload,
+        )
+        self_asserted_verified_cost = await client.post(
+            f"/admin/catalogue/products/{product_id}/provider-cost-observations",
+            headers={"Authorization": "Bearer admin-token"},
+            json={**cost_observation_payload, "evidence_class": "VERIFIED_ACTUAL"},
+        )
 
     assert unauthenticated.status_code == 401
     assert customer.status_code == 403
@@ -674,6 +894,8 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
     assert overlapping_sync.status_code == 409
     assert missing.status_code == 404
     assert invalid_price.status_code == 422
+    assert read_only_cost_observation.status_code == 403
+    assert self_asserted_verified_cost.status_code == 422
     persisted_audit = await catalogue_admin_session.scalar(
         select(AuditLog).where(AuditLog.action == "admin.catalogue.family.created")
     )
@@ -686,8 +908,18 @@ async def test_admin_catalogue_routes_enforce_identity_roles_and_response_contra
             )
         ).all()
     )
-    assert len(persisted_variants) == 2
-    assert all(variant.is_available for variant in persisted_variants)
+    assert len(persisted_variants) == 0
+    persisted_discoveries = list(
+        (
+            await catalogue_admin_session.scalars(
+                select(ProviderProductDiscovery).where(
+                    ProviderProductDiscovery.provider_id == provider_id
+                )
+            )
+        ).all()
+    )
+    assert len(persisted_discoveries) == 2
+    assert all(item.status == "awaiting_review" for item in persisted_discoveries)
     assert await catalogue_admin_session.scalar(
         select(func.count()).select_from(CustomerSellingPrice)
     ) == 1

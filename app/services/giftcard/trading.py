@@ -276,17 +276,72 @@ class GiftCardTradingService:
             await self._handle_provider_failure(transaction=resolved, reason=str(exc))
             raise GiftCardException(detail=str(exc)) from exc
 
+        return await self._apply_provider_response(
+            transaction=resolved,
+            provider_response=provider_response,
+            provider_name=provider_name,
+        )
+
+    async def lookup_provider_transaction_status(
+        self,
+        *,
+        provider_reference: str,
+        provider_identifier: str,
+        provider_operation: Callable[[Provider], Awaitable[Any]],
+    ) -> dict[str, Any]:
+        """Fetch provider-authoritative transaction status without changing transaction state."""
+        return await self.provider_service.execute_giftcard(
+            operation=provider_operation,
+            provider_identifier=provider_identifier,
+            validate=self._validate_provider_payload,
+            normalize=self._normalize_provider_response,
+            payload={"provider_reference": provider_reference},
+        )
+
+    async def process_verified_provider_status(
+        self,
+        *,
+        reference: str,
+        provider_response: dict[str, Any],
+        provider_name: str,
+    ) -> dict[str, Any]:
+        """Apply a status response only after a provider lookup has succeeded."""
+        resolved = await self._resolve_transaction(transaction=None, reference=reference)
+        if not isinstance(provider_response, dict) or not provider_response.get("status"):
+            raise ValidationException("Verified provider status is missing.")
+        if self._normalize_status(provider_response["status"]) not in {
+            "pending",
+            "succeeded",
+            "failed",
+            "timeout",
+            "duplicate",
+            "reversed",
+        }:
+            raise ValidationException("Verified provider status is not recognized.")
+        return await self._apply_provider_response(
+            transaction=resolved,
+            provider_response=provider_response,
+            provider_name=provider_name,
+        )
+
+    async def _apply_provider_response(
+        self,
+        *,
+        transaction: Transaction,
+        provider_response: dict[str, Any],
+        provider_name: str | None,
+    ) -> dict[str, Any]:
         status = self._normalize_status(provider_response.get("status"))
         async with self._transaction_scope():
-            transaction_record = await self.transaction_repository.get_by_reference_for_update(resolved.reference)
+            transaction_record = await self.transaction_repository.get_by_reference_for_update(transaction.reference)
             if transaction_record is None:
                 raise ValidationException("Gift card trade transaction was not found.")
 
             if transaction_record.transaction_type == "giftcard_sell":
                 if getattr(transaction_record, "credit_applied", False):
-                    return await self._build_response(transaction_record)
+                    return self._build_response(transaction_record)
                 if self._normalize_status(transaction_record.status) in {"failed", "cancelled", "reversed"} and status in {"succeeded", "completed", "settled"}:
-                    return await self._build_response(transaction_record)
+                    return self._build_response(transaction_record)
 
             metadata = self._parse_metadata(transaction_record.metadata_payload)
             payout_amount = self._coerce_optional_decimal(provider_response.get("payout_amount"))
@@ -334,7 +389,7 @@ class GiftCardTradingService:
             else:
                 self.logger.info("giftcard_trade_pending", extra={"reference": transaction_record.reference, "status": status})
 
-            return await self._build_response(transaction_record)
+            return self._build_response(transaction_record)
 
     async def retry_giftcard_trade(
         self,

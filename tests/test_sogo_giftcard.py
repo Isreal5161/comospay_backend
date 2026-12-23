@@ -590,12 +590,121 @@ class TestSogoProviderUnsupportedOperations:
             await sogo_provider_with_key.submit_card(card_data={})
 
     @pytest.mark.asyncio
-    async def test_get_transaction_status_not_supported(
-        self, sogo_provider_with_key: SogoGiftCardProvider
+    async def test_get_transaction_status_supported(
+        self,
+        sogo_provider_with_key: SogoGiftCardProvider,
+        mock_httpx_client: FakeAsyncClient,
     ) -> None:
-        """Test that get_transaction_status raises error."""
-        with pytest.raises(SogoProviderUnavailableError, match="not supported"):
-            await sogo_provider_with_key.get_transaction_status(provider_reference="REF123")
+        """Test that get_transaction_status uses the documented transaction lookup."""
+        mock_httpx_client.queue.append(FakeAsyncClientResponse(
+            200,
+            {
+                "data": {
+                    "id": "TX-1",
+                    "reference": "REF123",
+                    "status": "completed",
+                    "payout_amount": {"raw": 125000, "formatted": "NGN 125,000.00", "currency": "NGN"},
+                },
+            },
+        ))
+        result = await sogo_provider_with_key.get_transaction_status(provider_reference="REF123")
+        assert result["status"] == "completed"
+        assert result["provider_reference"] == "REF123"
+        assert result["payout_amount"] == 125000
+        assert result["payout_currency"] == "NGN"
+
+    @pytest.mark.asyncio
+    async def test_get_transaction_status_maps_documented_transaction_resource(
+        self,
+        sogo_provider_with_key: SogoGiftCardProvider,
+        mock_httpx_client: FakeAsyncClient,
+    ) -> None:
+        mock_httpx_client.queue.append(
+            FakeAsyncClientResponse(
+                200,
+                {
+                    "data": {
+                        "id": "TX-2",
+                        "reference": "SOGO-REF-2",
+                        "status": {"value": "completed", "is_final": True},
+                        "amount": {"raw": 125000, "formatted": "NGN 125,000.00", "currency": "NGN"},
+                        "net_amount": {"raw": 124000, "formatted": "NGN 124,000.00"},
+                    }
+                },
+            )
+        )
+
+        result = await sogo_provider_with_key.get_transaction_status(provider_reference="SOGO-REF-2")
+
+        assert result == {
+            "status": "completed",
+            "provider": "sogo",
+            "provider_reference": "SOGO-REF-2",
+            "provider_transaction_id": "TX-2",
+            "payout_amount": 124000,
+            "payout_currency": "NGN",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["pending", "failed", "cancelled"])
+    async def test_get_transaction_status_preserves_non_success_status(
+        self,
+        status: str,
+        sogo_provider_with_key: SogoGiftCardProvider,
+        mock_httpx_client: FakeAsyncClient,
+    ) -> None:
+        mock_httpx_client.queue.append(
+            FakeAsyncClientResponse(
+                200,
+                {
+                    "data": {
+                        "id": "TX-3",
+                        "reference": "SOGO-REF-3",
+                        "status": {"value": status, "is_final": status != "pending"},
+                        "amount": {"raw": 125000, "currency": "NGN"},
+                        "net_amount": {"raw": 124000},
+                    }
+                },
+            )
+        )
+
+        result = await sogo_provider_with_key.get_transaction_status(provider_reference="SOGO-REF-3")
+
+        assert result["status"] == status
+        assert result["payout_amount"] == 124000
+
+    @pytest.mark.asyncio
+    async def test_get_transaction_status_rejects_unknown_reference(
+        self,
+        sogo_provider_with_key: SogoGiftCardProvider,
+        mock_httpx_client: FakeAsyncClient,
+    ) -> None:
+        mock_httpx_client.queue.append(FakeAsyncClientResponse(404, {"error": "not_found"}))
+
+        with pytest.raises(SogoProviderUnavailableError, match="Failed to look up"):
+            await sogo_provider_with_key.get_transaction_status(provider_reference="UNKNOWN")
+
+    @pytest.mark.asyncio
+    async def test_get_transaction_status_rejects_timeout(
+        self,
+        sogo_provider_with_key: SogoGiftCardProvider,
+        mock_httpx_client: FakeAsyncClient,
+    ) -> None:
+        mock_httpx_client.queue.append(httpx.TimeoutException("provider timeout"))
+
+        with pytest.raises(SogoProviderUnavailableError, match="Failed to look up"):
+            await sogo_provider_with_key.get_transaction_status(provider_reference="SOGO-REF-4")
+
+    @pytest.mark.asyncio
+    async def test_get_transaction_status_rejects_malformed_response(
+        self,
+        sogo_provider_with_key: SogoGiftCardProvider,
+        mock_httpx_client: FakeAsyncClient,
+    ) -> None:
+        mock_httpx_client.queue.append(FakeAsyncClientResponse(200, {"data": {"status": {"is_final": True}}}))
+
+        with pytest.raises(SogoProviderUnavailableError, match="status is missing"):
+            await sogo_provider_with_key.get_transaction_status(provider_reference="SOGO-REF-5")
 
 
 class TestSogoProviderHealthCheck:
