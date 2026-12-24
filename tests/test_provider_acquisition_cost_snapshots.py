@@ -13,7 +13,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
-from app.models import Admin, Provider, ProviderAcquisitionCost, ProviderCostSnapshot, Transaction, User, Wallet
+from app.models import (
+    Admin,
+    Provider,
+    ProviderAcquisitionCost,
+    ProviderCostEvidence,
+    ProviderCostSnapshot,
+    Transaction,
+    User,
+    Wallet,
+)
 from app.models.audit_log import AuditLog
 from app.repositories.provider_acquisition_cost_repository import ProviderAcquisitionCostRepository
 from app.services.provider_acquisition_cost_service import (
@@ -48,6 +57,9 @@ class FakeProviderCostRepository:
     async def find_matching_configuration(self, **kwargs):
         self.lookup = kwargs
         return self.configuration
+
+    async def find_verified_cost_evidence(self, **kwargs):
+        return None
 
     async def create_snapshot(self, snapshot):
         self.created.append(snapshot)
@@ -654,3 +666,97 @@ async def test_cost_configuration_rolls_back_when_audit_persistence_fails(cost_d
 
         assert await session.scalar(select(func.count()).select_from(ProviderAcquisitionCost)) == 0
         assert await session.scalar(select(func.count()).select_from(AuditLog)) == 0
+
+
+@pytest.mark.asyncio
+async def test_verified_actual_evidence_requires_independent_review(cost_database) -> None:
+    async with cost_database() as session:
+        submitter = Admin(email="evidence-submit@example.test", role="admin", status="active")
+        reviewer = Admin(email="evidence-review@example.test", role="admin", status="active")
+        user = User(email="evidence-user@example.test", status="active")
+        wallet = Wallet(user_id=user.id, currency="NGN")
+        provider = Provider(
+            name="AidaPay",
+            code="aidapay",
+            category="airtime",
+            status="active",
+            is_active=True,
+        )
+        session.add_all([submitter, reviewer, user, provider])
+        await session.flush()
+        wallet.user_id = user.id
+        session.add(wallet)
+        await session.flush()
+        now = datetime.now(timezone.utc)
+        transaction_record = Transaction(
+            reference="ACTUAL-COST-001",
+            user_id=user.id,
+            wallet_id=wallet.id,
+            transaction_type="airtime_purchase",
+            category="airtime",
+            amount=Decimal("100.00"),
+            currency="NGN",
+            charges=Decimal("0.00"),
+            total_amount=Decimal("100.00"),
+            status="completed",
+            provider_name="AidaPay",
+            provider_reference="AIDAPAY-001",
+            provider_transaction_id="AIDAPAY-TX-001",
+            metadata_payload=json.dumps({"network": "MTN"}),
+            created_at=now - timedelta(minutes=5),
+        )
+        session.add(transaction_record)
+        await session.flush()
+        await session.commit()
+        submitter_id = submitter.id
+        reviewer_id = reviewer.id
+        service = ProviderAcquisitionCostAdministrationService(
+            session,
+            ProviderAcquisitionCostRepository(session),
+        )
+        submitted = await service.create_actual_evidence(
+            admin_id=submitter_id,
+            payload={
+                "transaction_reference": transaction_record.reference,
+                "cost_value": Decimal("70.00"),
+                "currency": "NGN",
+                "evidence_source": "Provider settlement report",
+                "evidence_reference": "SETTLEMENT-001",
+                "effective_from": now - timedelta(hours=1),
+                "effective_until": now + timedelta(hours=1),
+                "evidence_note": "Independent source-backed actual cost.",
+            },
+        )
+
+        evidence_id = UUID(submitted["id"])
+        with pytest.raises(ValueError, match="different administrator"):
+            await service.review_evidence(
+                evidence_id,
+                admin_id=submitter_id,
+                decision="verify",
+                review_note="Cannot self-review.",
+            )
+
+        reviewed = await service.review_evidence(
+            evidence_id,
+            admin_id=reviewer_id,
+            decision="verify",
+            review_note="Settlement report independently verified.",
+        )
+        assert reviewed["status"] == "verified"
+        evidence = await session.get(ProviderCostEvidence, evidence_id)
+        snapshot = await ProviderCostSnapshotService(
+            ProviderAcquisitionCostRepository(session)
+        ).capture_successful_transaction(transaction_record)
+        assert evidence is not None
+        assert evidence.evidence_class == "VERIFIED_ACTUAL"
+        assert evidence.status == "verified"
+        found_evidence = await ProviderAcquisitionCostRepository(
+            session
+        ).get_actual_cost_evidence(transaction_record.id)
+        assert found_evidence is not None
+        assert snapshot is not None
+        assert snapshot.source_class == "VERIFIED_ACTUAL"
+        assert snapshot.cost_amount == Decimal("70.00")
+        assert snapshot.gross_margin == Decimal("30.00")
+        assert snapshot.evidence_reference == "SETTLEMENT-001"

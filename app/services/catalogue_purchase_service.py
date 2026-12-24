@@ -42,6 +42,10 @@ class CataloguePurchaseService:
     def __init__(self, repository: CatalogueRepository) -> None:
         self.repository = repository
 
+    @classmethod
+    def supports_family(cls, family_code: str) -> bool:
+        return family_code in cls._FAMILY_BY_TRANSACTION.values()
+
     async def consume_quote(
         self,
         *,

@@ -40,7 +40,7 @@ class PublicProductResponse(BaseModel):
     meter_type: str | None
     card_country: str | None
     card_format: str | None
-    availability: Literal["available", "unavailable", "unknown"]
+    availability: Literal["available", "unavailable", "unknown", "unsupported"]
 
 
 class PublicProductPage(BaseModel):

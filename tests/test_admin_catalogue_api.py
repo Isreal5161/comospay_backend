@@ -156,7 +156,7 @@ async def test_provider_setup_resolves_missing_and_legacy_identities_without_exp
     assert aidapay["code"] == "aidapay"
     assert aidapay["id"] is not None
     assert aidapay["category"] == "airtime"
-    assert aidapay["environment"] == "production"
+    assert aidapay["environment"] == "sandbox"
     assert aidapay["status"] == "inactive"
     assert aidapay["is_active"] is False
     assert vtugate["code"] == "vtugate"
@@ -168,6 +168,13 @@ async def test_provider_setup_resolves_missing_and_legacy_identities_without_exp
         "AIDAPAY_BASE_URL",
         "AIDAPAY_ACCOUNT_PIN",
     }
+    with pytest.raises(ValidationException) as invalid_environment:
+        await service.configure_provider(
+            provider_id=aidapay["id"],
+            admin_id=admin_id,
+            config={"environment": "staging"},
+        )
+    assert invalid_environment.value.error_code == "PROVIDER_ENVIRONMENT_INVALID"
 
     with pytest.raises(ValidationException) as duplicate:
         await service.create_provider_identity(

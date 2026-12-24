@@ -87,7 +87,9 @@ def runtime_configuration_status(
         elif not _configured(value):
             missing.append(label)
 
-    notes: list[str] = []
+    notes: list[str] = [
+        "The recorded environment must match the deployment-configured provider endpoint and credentials."
+    ]
     if code == "sogo" and not _configured(getattr(settings_obj, "sogo_api_base_url", None)):
         notes.append("Sogo uses its existing sandbox base URL default when no URL is configured.")
     if code == "clubconnect":

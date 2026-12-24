@@ -1013,7 +1013,7 @@ async def test_finance_controller_requires_authenticated_admin_context():
 
     with pytest.raises(HTTPException) as error:
         await controller.get_finance_report(request=request)
-    assert error.value.status_code == 401
+    assert error.value.status_code == 403
 
 
 @pytest.mark.asyncio

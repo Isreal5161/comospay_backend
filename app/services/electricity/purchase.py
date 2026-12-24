@@ -316,6 +316,12 @@ class ElectricityPurchaseService:
             if current.status in {"reversed", "cancelled"}:
                 return await self._build_response(current)
             await self._reverse_wallet_debit(transaction=current, reason=reason or "electricity_purchase_reversed")
+            if self.cost_snapshot_service is not None:
+                await self.cost_snapshot_service.reverse_transaction_income(
+                    current,
+                    event_reference=f"electricity-reversal:{current.reference}",
+                    source_reference=reason or "electricity_purchase_reversed",
+                )
             current.status = "reversed"
             current.metadata_payload = self._serialize_metadata(
                 {
@@ -354,6 +360,7 @@ class ElectricityPurchaseService:
             if resolved.status in {"failed", "cancelled", "reversed"}:
                 wallet = await self._get_wallet_for_transaction(resolved)
                 await self._debit_wallet(transaction=resolved, wallet=wallet, amount=resolved.amount)
+                metadata = self._parse_metadata(resolved.metadata_payload)
             resolved.status = "pending"
             metadata["provider_attempted"] = False
             metadata["provider_outcome_uncertain"] = False
@@ -464,6 +471,9 @@ class ElectricityPurchaseService:
             metadata={"source": "electricity_purchase"},
         )
         metadata["debit_applied"] = True
+        metadata["reversal_applied"] = False
+        metadata["reversed"] = False
+        metadata.pop("reversal_reason", None)
         transaction.metadata_payload = self._serialize_metadata(metadata)
         await self.transaction_repository.update_transaction(transaction, metadata_payload=transaction.metadata_payload)
 
@@ -503,6 +513,12 @@ class ElectricityPurchaseService:
             status="POSTED",
             metadata={"source": "electricity_purchase_reversal"},
         )
+        if self.cost_snapshot_service is not None:
+            await self.cost_snapshot_service.reverse_transaction_income(
+                transaction,
+                event_reference=f"electricity-refund:{transaction.reference}",
+                source_reference=reason,
+            )
         metadata["debit_applied"] = False
         metadata["reversal_applied"] = True
         metadata["reversal_reason"] = reason or "electricity_purchase_reversed"

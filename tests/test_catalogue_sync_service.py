@@ -565,6 +565,112 @@ async def test_rejected_discovery_stays_unavailable_after_successful_refresh(ses
 
 
 @pytest.mark.asyncio
+async def test_provider_recovery_does_not_reactivate_unavailable_mapped_variant(session) -> None:
+    provider = await add_provider(session, "aidapay", "AidaPay")
+    admin = Admin(email="availability-admin@example.test", username="availability-admin", role="admin", is_active=True)
+    session.add(admin)
+    await session.commit()
+    admin_id = admin.id
+    manager = FakeProviderManager(
+        {
+            "fetch_data_networks": {
+                "success": True,
+                "data": [{"provider_name": "MTN", "provider_code": "mtn-data"}],
+            },
+            "fetch_data_plans": {
+                "success": True,
+                "data": [{
+                    "package_name": "MTN 1GB",
+                    "package_api_code": "mtn-1gb",
+                    "price": "1200.00",
+                    "currency": "NGN",
+                    "is_available": True,
+                }],
+            },
+        }
+    )
+    sync_service = CatalogueSyncService(session, provider_manager=manager)
+    await sync_service.sync_provider_catalogue("aidapay", family_code="data")
+    discovery = await session.scalar(select(ProviderProductDiscovery))
+    assert discovery is not None
+    await session.commit()
+
+    admin_service = build_admin_catalogue_service(session, manager)
+    await admin_service.map_discovery(
+        discovery.id,
+        admin_id=admin.id,
+        payload=CatalogueDiscoveryMappingRequest(
+            new_product=ProductCreate(
+                family_id=discovery.product_family_id,
+                code="mtn-1gb-availability",
+                name="MTN 1GB",
+                currency="NGN",
+                service_mode="fixed_package",
+                network_identifier="MTN",
+            )
+        ),
+        request_id="map-availability-test",
+    )
+    variant = await session.scalar(
+        select(ProviderProductVariant).where(
+            ProviderProductVariant.provider_id == provider.id
+        )
+    )
+    assert variant is not None and variant.is_available is True
+    variant_id = variant.id
+    product_id = variant.product_id
+    await session.commit()
+
+    manager.responses["fetch_data_plans"] = {
+        "success": True,
+        "data": [{
+            "package_name": "MTN 1GB",
+            "package_api_code": "mtn-1gb",
+            "price": "1200.00",
+            "currency": "NGN",
+            "is_available": False,
+        }],
+    }
+    unavailable_run = await sync_service.sync_provider_catalogue("aidapay", family_code="data")
+    await session.refresh(discovery)
+    await session.refresh(variant)
+    assert unavailable_run.status == "succeeded"
+    assert discovery.is_available is False
+    assert variant.is_available is False
+    await session.commit()
+    with pytest.raises(ValueError, match="successful sync confirms availability"):
+        await admin_service.update_variant_availability(
+            variant_id,
+            admin_id=admin_id,
+            is_available=True,
+            request_id="enable-unavailable-variant-test",
+        )
+    await session.commit()
+
+    manager.responses["fetch_data_plans"]["data"][0]["is_available"] = True
+    recovered_run = await sync_service.sync_provider_catalogue("aidapay", family_code="data")
+    await session.refresh(discovery)
+    await session.refresh(variant)
+
+    assert recovered_run.status == "succeeded"
+    assert discovery.is_available is True
+    assert variant.is_available is False
+    assert variant.sync_status == "succeeded"
+    await session.commit()
+
+    enabled_variant = await admin_service.update_variant_availability(
+        variant_id,
+        admin_id=admin_id,
+        is_available=True,
+        request_id="enable-recovered-variant-test",
+    )
+    assert enabled_variant["is_available"] is True
+    assert enabled_variant["sync_status"] == "succeeded"
+    availability = await CatalogueRepository(session).get_public_availability([product_id])
+    assert availability[product_id]["available_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_failed_data_refresh_preserves_previously_available_discovery(session) -> None:
     await add_provider(session, "aidapay", "AidaPay")
     manager = FakeProviderManager(

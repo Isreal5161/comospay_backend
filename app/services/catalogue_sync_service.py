@@ -1076,9 +1076,13 @@ class CatalogueSyncService:
                             variant.provider_service_identifier = candidate.provider_service_identifier
                             variant.provider_network_identifier = candidate.provider_network_identifier
                             variant.provider_category_metadata = item.source_metadata
-                            variant.is_available = item.is_available and item.status == "mapped"
+                            provider_available = item.is_available and item.status == "mapped"
+                            variant.is_available = (
+                                variant.is_available
+                                and provider_available
+                            )
                             variant.last_synced_at = now
-                            variant.sync_status = "succeeded" if variant.is_available else "unavailable"
+                            variant.sync_status = "succeeded" if provider_available else "unavailable"
                             variant.sync_error = None
                             if variant.id is not None:
                                 await self.repository.save(variant)

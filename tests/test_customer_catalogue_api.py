@@ -299,7 +299,7 @@ def test_scal018_migration_documents_irreversible_history_downgrade():
     assert all(parent in revisions for parent in revisions.values() if parent is not None)
     parents = {parent for parent in revisions.values() if parent is not None}
     assert [revision for revision in revisions if revision not in parents] == [
-        "scal019_quote_purchase_consumption"
+        "scal020_verified_provider_cost_evidence"
     ]
 
 
@@ -448,27 +448,26 @@ async def test_quote_expiration_is_returned_and_persisted(customer_catalogue_cli
         quote.expires_at = now - timedelta(minutes=30)
         await session.commit()
 
-    expired = await client.get(
-        f"/catalogue/quotes/{reference}",
-        headers=_customer_headers(customer_id),
-    )
-    async with factory() as session:
-        result = await session.execute(
-            select(CustomerQuote).where(CustomerQuote.reference == reference)
-        )
-        persisted = result.scalar_one()
-
-    assert expired.status_code == 200
-    assert expired.json()["status"] == "expired"
-    assert persisted.status == "expired"
-
     replay = await client.post(
         "/catalogue/quotes",
         json={"product_id": str(product_id), "currency": "NGN"},
         headers=headers,
     )
+    async with factory() as session:
+        persisted_after_replay = await session.scalar(
+            select(CustomerQuote).where(CustomerQuote.reference == reference)
+        )
     assert replay.status_code == 409
     assert "expired" in replay.json()["detail"].lower()
+    assert persisted_after_replay is not None
+    assert persisted_after_replay.status == "expired"
+
+    expired = await client.get(
+        f"/catalogue/quotes/{reference}",
+        headers=_customer_headers(customer_id),
+    )
+    assert expired.status_code == 200
+    assert expired.json()["status"] == "expired"
 
 
 @pytest.mark.asyncio
@@ -485,7 +484,7 @@ async def test_quote_rejects_unconfirmed_unavailable_and_unsupported_products(
     )
     no_mapping_customer, no_mapping_product, _ = await _seed_product(
         factory,
-        family_code="no_mapping",
+        family_code="airtime",
         include_variant=False,
     )
     unknown = await client.post(
@@ -495,7 +494,7 @@ async def test_quote_rejects_unconfirmed_unavailable_and_unsupported_products(
     )
     variable_customer, variable_product, _ = await _seed_product(
         factory,
-        family_code="airtime",
+        family_code="electricity",
         service_mode="amount_based",
     )
     amount_based = await client.post(
@@ -512,7 +511,37 @@ async def test_quote_rejects_unconfirmed_unavailable_and_unsupported_products(
 
 
 @pytest.mark.asyncio
-async def test_gift_card_quotes_require_exact_fixed_product_configuration(
+async def test_public_availability_requires_a_successful_provider_sync(customer_catalogue_client):
+    client, factory = customer_catalogue_client
+    customer_id, product_id, _ = await _seed_product(factory)
+    async with factory() as session:
+        variant = await session.scalar(
+            select(ProviderProductVariant).where(
+                ProviderProductVariant.product_id == product_id
+            )
+        )
+        assert variant is not None
+        variant.is_available = True
+        variant.sync_status = "unavailable"
+        await session.commit()
+
+    product = await client.get(
+        f"/catalogue/products/{product_id}",
+        headers=_customer_headers(customer_id),
+    )
+    quote = await client.post(
+        "/catalogue/quotes",
+        json={"product_id": str(product_id), "currency": "NGN"},
+        headers={**_customer_headers(customer_id), "Idempotency-Key": "stale-sync-status"},
+    )
+
+    assert product.status_code == 200
+    assert product.json()["availability"] == "unavailable"
+    assert quote.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_gift_card_products_are_not_quoteable_without_a_customer_buy_provider(
     customer_catalogue_client,
 ):
     client, factory = customer_catalogue_client
@@ -528,6 +557,10 @@ async def test_gift_card_quotes_require_exact_fixed_product_configuration(
         price_currency="NGN",
         display_metadata='{"provider_reported_sell_rates":{"USD":{"ecode":{"NGN":800}}}}',
     )
+    product_response = await client.get(
+        f"/catalogue/products/{product_id}",
+        headers=_customer_headers(customer_id),
+    )
     response = await client.post(
         "/catalogue/quotes",
         json={
@@ -541,26 +574,10 @@ async def test_gift_card_quotes_require_exact_fixed_product_configuration(
         headers={**_customer_headers(customer_id), "Idempotency-Key": "fixed-giftcard"},
     )
 
-    assert response.status_code == 201
-    assert Decimal(response.json()["amount"]) == Decimal("40000.00")
-    assert response.json()["currency"] == "NGN"
-    assert Decimal(response.json()["face_value"]) == Decimal("50")
-    assert response.json()["face_value_currency"] == "USD"
-    assert "provider_reported_sell_rates" not in response.text
-
-    mismatch = await client.post(
-        "/catalogue/quotes",
-        json={
-            "product_id": str(product_id),
-            "currency": "NGN",
-            "face_value": "50",
-            "face_value_currency": "CAD",
-            "card_type": "ecode",
-            "country": "US",
-        },
-        headers={**_customer_headers(customer_id), "Idempotency-Key": "mismatched-face-currency"},
-    )
-    assert mismatch.status_code == 422
+    assert product_response.status_code == 200
+    assert product_response.json()["availability"] == "unsupported"
+    assert response.status_code == 422
+    assert "not currently supported" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -588,7 +605,7 @@ async def test_invalid_product_identifiers_and_missing_current_price_are_rejecte
 
 
 @pytest.mark.asyncio
-async def test_sogo_rate_based_gift_card_is_not_converted_into_a_customer_quote(
+async def test_sogo_sell_rates_do_not_make_gift_card_purchase_quoteable(
     customer_catalogue_client,
 ):
     client, factory = customer_catalogue_client
@@ -616,7 +633,33 @@ async def test_sogo_rate_based_gift_card_is_not_converted_into_a_customer_quote(
     )
 
     assert response.status_code == 422
-    assert "provider reference rates" in response.json()["detail"]
+    assert "not currently supported" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_education_products_are_explicitly_unsupported_in_customer_catalogue(
+    customer_catalogue_client,
+):
+    client, factory = customer_catalogue_client
+    customer_id, product_id, _ = await _seed_product(
+        factory,
+        family_code="education",
+    )
+
+    product_response = await client.get(
+        f"/catalogue/products/{product_id}",
+        headers=_customer_headers(customer_id),
+    )
+    quote_response = await client.post(
+        "/catalogue/quotes",
+        json={"product_id": str(product_id), "currency": "NGN"},
+        headers={**_customer_headers(customer_id), "Idempotency-Key": "unsupported-education"},
+    )
+
+    assert product_response.status_code == 200
+    assert product_response.json()["availability"] == "unsupported"
+    assert quote_response.status_code == 422
+    assert "not currently supported" in quote_response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -625,13 +668,13 @@ async def test_fixed_fee_and_percentage_prices_are_rejected_without_creating_quo
 ):
     client, factory = customer_catalogue_client
 
-    for method, kwargs in (
-        ("fixed_fee", {"fixed_fee": Decimal("10.00")}),
-        ("percentage_markup", {"percentage": Decimal("5.0000")}),
+    for family_code, method, kwargs in (
+        ("airtime", "fixed_fee", {"fixed_fee": Decimal("10.00")}),
+        ("data", "percentage_markup", {"percentage": Decimal("5.0000")}),
     ):
         customer_id, product_id, _ = await _seed_product(
             factory,
-            family_code=f"{method}-catalogue",
+            family_code=family_code,
             price_method=method,
             **kwargs,
         )

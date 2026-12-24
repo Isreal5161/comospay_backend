@@ -40,12 +40,16 @@ class PlatformIncomeRepository:
         provider_cost_currency: str,
         provider_cost_reference: str,
         service_category: str,
+        cost_evidence_class: str = "VERIFIED_ACTUAL",
         recognized_at: datetime | None = None,
     ) -> PlatformIncome:
         provider_cost = Decimal(provider_cost)
         provider_cost_currency = provider_cost_currency.strip().upper()
         provider_cost_reference = provider_cost_reference.strip()
         service_category = service_category.strip().lower()
+        cost_evidence_class = cost_evidence_class.strip().upper()
+        if cost_evidence_class not in {"VERIFIED_ACTUAL", "VERIFIED_CONTRACTUAL"}:
+            raise ValueError("Platform income requires verified actual or contractual provider-cost evidence.")
         if not provider_cost.is_finite() or provider_cost < 0:
             raise ValueError("Actual provider cost must be a non-negative finite amount.")
         if not provider_cost_currency or len(provider_cost_currency) > 10:
@@ -83,14 +87,13 @@ class PlatformIncomeRepository:
         gross_margin = selling_amount - provider_cost
         amount = max(gross_margin, Decimal("0.00"))
         status = "recognized" if gross_margin > 0 else "loss" if gross_margin < 0 else "zero_margin"
-        source_type = "provider_actual_cost"
+        source_type = "verified_provider_cost"
         income_category = service_category
 
         result = await self.session.execute(
             select(PlatformIncome)
             .where(
                 PlatformIncome.transaction_id == transaction_id,
-                PlatformIncome.source_type == source_type,
                 PlatformIncome.income_category == income_category,
             )
             .with_for_update()
@@ -101,6 +104,7 @@ class PlatformIncomeRepository:
                 record.amount != amount
                 or record.currency != currency
                 or record.source_reference != provider_cost_reference
+                or record.cost_evidence_class != cost_evidence_class
                 or record.provider_identifier != provider_identifier
                 or record.provider_reference != provider_reference
                 or record.selling_amount != selling_amount
@@ -124,6 +128,7 @@ class PlatformIncomeRepository:
             currency=currency,
             amount=amount,
             status=status,
+            cost_evidence_class=cost_evidence_class,
             recognized_at=recognized_at or now,
             created_at=now,
             updated_at=now,
@@ -427,7 +432,9 @@ class PlatformIncomeRepository:
             ),
             ~select(PlatformIncome.id).where(
                 PlatformIncome.transaction_id == Transaction.id,
-                PlatformIncome.source_type == "provider_actual_cost",
+                PlatformIncome.cost_evidence_class.in_(
+                    ("VERIFIED_ACTUAL", "VERIFIED_CONTRACTUAL")
+                ),
                 PlatformIncome.status.in_(("recognized", "loss", "zero_margin")),
             ).exists(),
         ]

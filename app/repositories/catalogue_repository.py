@@ -187,7 +187,14 @@ class CatalogueRepository:
                 func.sum(case((active_provider, 1), else_=0)).label("active_provider_count"),
                 func.sum(
                     case(
-                        (and_(active_provider, ProviderProductVariant.is_available.is_(True)), 1),
+                        (
+                            and_(
+                                active_provider,
+                                ProviderProductVariant.is_available.is_(True),
+                                ProviderProductVariant.sync_status == "succeeded",
+                            ),
+                            1,
+                        ),
                         else_=0,
                     )
                 ).label("available_count"),

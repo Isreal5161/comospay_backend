@@ -157,7 +157,7 @@ class ProviderAdministrationService:
                         description=payload.description.strip() if payload.description else None,
                         status="inactive",
                         is_active=False,
-                        environment=(payload.environment or "production").strip().lower(),
+                        environment=payload.environment,
                         priority=payload.priority or 0,
                         base_url=None,
                         credential_ref=None,
@@ -185,9 +185,19 @@ class ProviderAdministrationService:
         if self.provider_repository is None or self.session is None:
             raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
 
-        actor_admin_id = await self._require_authorized_admin(payload)
         action = str(payload.get("action") or "update").strip().lower()
-        config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+        raw_config = payload.get("config")
+        config = dict(raw_config) if isinstance(raw_config, dict) else {}
+        environment = config.get("environment")
+        if environment is not None:
+            normalized_environment = str(environment).strip().lower()
+            if normalized_environment not in {"sandbox", "production"}:
+                raise ValidationException(
+                    detail="Provider environment must be sandbox or production.",
+                    error_code="PROVIDER_ENVIRONMENT_INVALID",
+                )
+            config["environment"] = normalized_environment
+        actor_admin_id = await self._require_authorized_admin(payload)
         supported_fields = {
             "description",
             "environment",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -34,7 +35,10 @@ class ProviderCreate(ProviderBase):
     description: str | None = Field(default=None, description="Provider description.")
     status: str | None = Field(default="active", max_length=50, description="Provider status.")
     is_active: bool | None = Field(default=True, description="Whether the provider is active.")
-    environment: str | None = Field(default="production", max_length=50, description="Provider environment.")
+    environment: Literal["sandbox", "production"] = Field(
+        default="sandbox",
+        description="Provider runtime environment.",
+    )
     priority: int | None = Field(default=0, ge=0, description="Provider priority.")
     metadata_payload: str | None = Field(default=None, description="Optional non-sensitive metadata payload.")
 
@@ -49,7 +53,10 @@ class ProviderUpdate(BaseModel):
     description: str | None = Field(default=None, description="Provider description.")
     status: str | None = Field(default=None, max_length=50, description="Provider status.")
     is_active: bool | None = Field(default=None, description="Whether the provider is active.")
-    environment: str | None = Field(default=None, max_length=50, description="Provider environment.")
+    environment: Literal["sandbox", "production"] | None = Field(
+        default=None,
+        description="Provider runtime environment.",
+    )
     priority: int | None = Field(default=None, ge=0, description="Provider priority.")
     metadata_payload: str | None = Field(default=None, description="Optional non-sensitive metadata payload.")
 

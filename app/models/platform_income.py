@@ -20,6 +20,10 @@ class PlatformIncome(Base):
         CheckConstraint("selling_amount > 0", name="ck_platform_income_selling_amount_positive"),
         CheckConstraint("provider_cost >= 0", name="ck_platform_income_provider_cost_non_negative"),
         CheckConstraint(
+            "cost_evidence_class IN ('VERIFIED_ACTUAL', 'VERIFIED_CONTRACTUAL')",
+            name="ck_platform_income_cost_evidence_class",
+        ),
+        CheckConstraint(
             "amount = CASE WHEN gross_margin > 0 THEN gross_margin ELSE 0 END",
             name="ck_platform_income_amount_matches_positive_margin",
         ),
@@ -101,6 +105,13 @@ class PlatformIncome(Base):
         default="unverified",
         index=True,
         doc="Recognition lifecycle status for the income record.",
+    )
+    cost_evidence_class: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+        default="VERIFIED_ACTUAL",
+        server_default="VERIFIED_ACTUAL",
+        doc="Verified actual or contractual cost evidence used for recognition.",
     )
     recognized_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -333,6 +333,7 @@ class TVPurchaseService:
             if resolved.status in {"failed", "cancelled", "reversed"}:
                 wallet = await self._get_wallet_for_transaction(resolved)
                 await self._debit_wallet(transaction=resolved, wallet=wallet, amount=resolved.amount)
+                metadata = self._parse_metadata(resolved.metadata_payload)
             resolved.status = "pending"
             metadata["provider_attempted"] = False
             metadata["provider_outcome_uncertain"] = False
@@ -354,6 +355,12 @@ class TVPurchaseService:
     async def reverse_reconciled_failure(self, *, transaction: Transaction, reason: str) -> None:
         """Reverse a failed transaction while its transaction row is locked by reconciliation."""
         await self._reverse_wallet_debit(transaction=transaction, reason=reason)
+        if self.cost_snapshot_service is not None:
+            await self.cost_snapshot_service.reverse_transaction_income(
+                transaction,
+                event_reference=f"tv-reconciliation-reversal:{transaction.reference}",
+                source_reference=reason,
+            )
 
     async def get_purchase_status(self, *, reference: str) -> dict[str, Any]:
         """Retrieve the current lifecycle state of a TV purchase."""
@@ -438,6 +445,9 @@ class TVPurchaseService:
             metadata={"source": "tv_purchase"},
         )
         metadata["debit_applied"] = True
+        metadata["reversal_applied"] = False
+        metadata["reversed"] = False
+        metadata.pop("reversal_reason", None)
         transaction.metadata_payload = self._serialize_metadata(metadata)
         await self.transaction_repository.update_transaction(transaction, metadata_payload=transaction.metadata_payload)
 
@@ -477,6 +487,12 @@ class TVPurchaseService:
             status="POSTED",
             metadata={"source": "tv_purchase_reversal"},
         )
+        if self.cost_snapshot_service is not None:
+            await self.cost_snapshot_service.reverse_transaction_income(
+                transaction,
+                event_reference=f"tv-refund:{transaction.reference}",
+                source_reference=reason,
+            )
         metadata["debit_applied"] = False
         metadata["reversal_applied"] = True
         metadata["reversal_reason"] = reason or "tv_purchase_reversed"

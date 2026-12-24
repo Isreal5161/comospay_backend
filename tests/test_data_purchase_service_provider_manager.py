@@ -459,3 +459,65 @@ async def test_duplicate_detection_checks_all_in_flight_matching_purchases() -> 
             network="AIRTEL",
             bundle_code="AIRTEL-1GB",
         )
+
+
+@pytest.mark.asyncio
+async def test_data_retry_reversal_uses_the_redebit_metadata() -> None:
+    user_id = uuid4()
+    wallet_repository = FakeWalletRepository()
+    wallet_repository.wallet.user_id = user_id
+    transaction_repository = FakeTransactionRepository()
+    provider_manager = FakeProviderManager(
+        response={"status": "failed", "message": "declined"}
+    )
+    ledger_service = FakeLedgerService()
+    transaction = SimpleNamespace(
+        id=uuid4(),
+        reference="data-retry-reversal",
+        user_id=user_id,
+        wallet_id=wallet_repository.wallet.id,
+        transaction_type="data_purchase",
+        category="data",
+        amount=Decimal("100.00"),
+        currency="NGN",
+        charges=Decimal("0"),
+        total_amount=Decimal("100.00"),
+        status="failed",
+        provider_name=None,
+        provider_reference=None,
+        provider_transaction_id=None,
+        external_reference=None,
+        description="Data purchase",
+        metadata_payload=json.dumps(
+            {
+                "phone_number": "08030000004",
+                "network": "MTN",
+                "bundle_code": "MTN-1GB",
+                "debit_applied": False,
+                "reversal_applied": True,
+                "reversed": True,
+            }
+        ),
+    )
+    transaction_repository.transactions[transaction.reference] = transaction
+    service = DataPurchaseService(
+        wallet_service=FakeWalletService(wallet_repository),
+        provider_service=SimpleNamespace(),
+        provider_manager=provider_manager,
+        transaction_repository=transaction_repository,
+        user_repository=FakeUserRepository(),
+        ledger_service=ledger_service,
+    )
+
+    result = await service.retry_data_purchase(
+        transaction=transaction,
+        provider_operation=lambda provider: None,
+    )
+
+    assert result["status"] == "failed"
+    assert wallet_repository.wallet.available_balance == Decimal("1000.00")
+    assert wallet_repository.wallet.ledger_balance == Decimal("1000.00")
+    assert [entry["entry_type"] for entry in ledger_service.entries] == ["DEBIT", "CREDIT"]
+    metadata = json.loads(transaction.metadata_payload)
+    assert metadata["debit_applied"] is False
+    assert metadata["reversal_applied"] is True

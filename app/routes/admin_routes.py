@@ -66,6 +66,9 @@ from app.schemas.kyc_schema import KYCApprovalSchema
 from app.schemas.provider_acquisition_cost_schema import (
     ProviderAcquisitionCostCreate,
     ProviderAcquisitionCostUpdate,
+    ProviderActualCostEvidenceCreate,
+    ProviderContractualCostEvidenceCreate,
+    ProviderCostEvidenceReview,
 )
 from app.schemas.provider_schema import ProviderCreate
 from app.services.notification_service import build_notification_service
@@ -1386,6 +1389,105 @@ async def list_provider_cost_configurations(
         is_active=is_active,
     )
     return success_response(result, "Provider acquisition-cost configurations retrieved.")
+
+
+@router.get("/provider-costs/evidence", status_code=status.HTTP_200_OK)
+async def list_provider_cost_evidence(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    evidence_class: str | None = Query(default=None, max_length=40),
+    evidence_status: str | None = Query(default=None, max_length=30),
+    provider_id: UUID | None = None,
+    service_type: str | None = Query(default=None, max_length=50),
+    service: ProviderAcquisitionCostAdministrationService = Depends(get_provider_cost_administration_service),
+) -> dict[str, Any]:
+    _provider_cost_admin_identity(request)
+    if evidence_class is not None and evidence_class.upper() not in {
+        "VERIFIED_ACTUAL",
+        "VERIFIED_CONTRACTUAL",
+    }:
+        raise HTTPException(status_code=422, detail="Unsupported provider-cost evidence class.")
+    if evidence_status is not None and evidence_status not in {
+        "pending_review",
+        "verified",
+        "rejected",
+    }:
+        raise HTTPException(status_code=422, detail="Unsupported provider-cost evidence status.")
+    result = await service.list_evidence(
+        page=page,
+        page_size=page_size,
+        evidence_class=evidence_class.upper() if evidence_class else None,
+        status=evidence_status,
+        provider_id=provider_id,
+        service_type=service_type.lower() if service_type else None,
+    )
+    return success_response(result, "Provider-cost evidence retrieved.")
+
+
+@router.post("/provider-costs/evidence/actual", status_code=status.HTTP_201_CREATED)
+async def submit_actual_provider_cost_evidence(
+    payload: ProviderActualCostEvidenceCreate,
+    request: Request,
+    service: ProviderAcquisitionCostAdministrationService = Depends(get_provider_cost_administration_service),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    try:
+        result = await service.create_actual_evidence(
+            admin_id=admin_id,
+            payload=payload.model_dump(mode="python"),
+            request_id=getattr(request.state, "request_id", None),
+        )
+    except ValueError as exc:
+        _provider_cost_error(exc)
+    return success_response(
+        result,
+        "Actual provider-cost evidence submitted for independent review.",
+        status.HTTP_201_CREATED,
+    )
+
+
+@router.post("/provider-costs/evidence/contractual", status_code=status.HTTP_201_CREATED)
+async def submit_contractual_provider_cost_evidence(
+    payload: ProviderContractualCostEvidenceCreate,
+    request: Request,
+    service: ProviderAcquisitionCostAdministrationService = Depends(get_provider_cost_administration_service),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    try:
+        result = await service.create_contractual_evidence(
+            admin_id=admin_id,
+            payload=payload.model_dump(mode="python"),
+            request_id=getattr(request.state, "request_id", None),
+        )
+    except ValueError as exc:
+        _provider_cost_error(exc)
+    return success_response(
+        result,
+        "Contractual provider-cost evidence submitted for independent review.",
+        status.HTTP_201_CREATED,
+    )
+
+
+@router.post("/provider-costs/evidence/{evidence_id}/review", status_code=status.HTTP_200_OK)
+async def review_provider_cost_evidence(
+    evidence_id: UUID,
+    payload: ProviderCostEvidenceReview,
+    request: Request,
+    service: ProviderAcquisitionCostAdministrationService = Depends(get_provider_cost_administration_service),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    try:
+        result = await service.review_evidence(
+            evidence_id,
+            admin_id=admin_id,
+            decision=payload.decision,
+            review_note=payload.review_note,
+            request_id=getattr(request.state, "request_id", None),
+        )
+    except ValueError as exc:
+        _provider_cost_error(exc)
+    return success_response(result, "Provider-cost evidence reviewed.")
 
 
 @router.post("/provider-costs/configurations", status_code=status.HTTP_201_CREATED)

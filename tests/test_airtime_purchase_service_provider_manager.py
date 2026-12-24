@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from decimal import Decimal
+import json
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 
 from app.services.airtime.purchase import AirtimePurchaseService
+from app.utils.exceptions import PaymentException
 
 
 class FakeCataloguePurchaseService:
@@ -110,6 +112,9 @@ class FakeTransactionRepository:
         return transaction
 
     async def get_by_reference(self, reference):
+        return self.transactions.get(reference)
+
+    async def get_by_reference_for_update(self, reference):
         return self.transactions.get(reference)
 
     async def update_transaction(self, transaction, **kwargs):
@@ -231,3 +236,127 @@ async def test_airtime_purchase_service_processes_existing_transaction_with_prov
     assert transaction.provider_name == "aidapay"
     assert transaction.provider_name == "aidapay"
     assert transaction.provider_reference == "prov-ref-001"
+
+
+@pytest.mark.asyncio
+async def test_uncertain_airtime_provider_outcome_cannot_be_retried() -> None:
+    user_id = uuid4()
+    wallet_repository = FakeWalletRepository()
+    wallet_repository.wallet.user_id = user_id
+    wallet_repository.wallet.available_balance = Decimal("900.00")
+    wallet_repository.wallet.ledger_balance = Decimal("900.00")
+    transaction_repository = FakeTransactionRepository()
+
+    class TimeoutProviderManager:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, operation: str, **kwargs):
+            self.calls += 1
+            raise TimeoutError("provider response timed out")
+
+    provider_manager = TimeoutProviderManager()
+    transaction = SimpleNamespace(
+        reference="airtime-uncertain",
+        user_id=user_id,
+        wallet_id=wallet_repository.wallet.id,
+        transaction_type="airtime_purchase",
+        amount=Decimal("100.00"),
+        currency="NGN",
+        status="pending",
+        provider_name=None,
+        provider_reference=None,
+        provider_transaction_id=None,
+        external_reference=None,
+        description="Airtime purchase",
+        metadata_payload=json.dumps(
+            {"phone_number": "08030000002", "network": "MTN", "debit_applied": True}
+        ),
+    )
+    transaction_repository.transactions[transaction.reference] = transaction
+    service = AirtimePurchaseService(
+        wallet_service=FakeWalletService(),
+        provider_service=SimpleNamespace(),
+        provider_manager=provider_manager,
+        transaction_repository=transaction_repository,
+        user_repository=FakeUserRepository(),
+        wallet_repository=wallet_repository,
+    )
+
+    with pytest.raises(PaymentException, match="outcome could not be confirmed"):
+        await service.process_airtime_purchase(transaction=transaction)
+
+    assert transaction.status == "pending"
+    metadata = json.loads(transaction.metadata_payload)
+    assert metadata["provider_attempted"] is True
+    assert metadata["provider_outcome_uncertain"] is True
+    assert wallet_repository.wallet.available_balance == Decimal("900.00")
+
+    with pytest.raises(PaymentException, match="pending reconciliation"):
+        await service.retry_airtime_purchase(transaction=transaction)
+    assert provider_manager.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_confirmed_airtime_failure_reverses_wallet_debit_once() -> None:
+    user_id = uuid4()
+    wallet_repository = FakeWalletRepository()
+    wallet_repository.wallet.user_id = user_id
+    wallet_repository.wallet.available_balance = Decimal("900.00")
+    wallet_repository.wallet.ledger_balance = Decimal("900.00")
+    transaction_repository = FakeTransactionRepository()
+
+    class FailedProviderManager:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, operation: str, **kwargs):
+            self.calls += 1
+            return {
+                "provider": "aidapay",
+                "data": {"status": "failed", "message": "purchase declined"},
+            }
+
+    transaction = SimpleNamespace(
+        reference="airtime-failed",
+        user_id=user_id,
+        wallet_id=wallet_repository.wallet.id,
+        transaction_type="airtime_purchase",
+        amount=Decimal("100.00"),
+        currency="NGN",
+        status="pending",
+        provider_name=None,
+        provider_reference=None,
+        provider_transaction_id=None,
+        external_reference=None,
+        description="Airtime purchase",
+        metadata_payload=json.dumps(
+            {"phone_number": "08030000003", "network": "MTN", "debit_applied": True}
+        ),
+    )
+    transaction_repository.transactions[transaction.reference] = transaction
+    service = AirtimePurchaseService(
+        wallet_service=FakeWalletService(),
+        provider_service=SimpleNamespace(),
+        provider_manager=FailedProviderManager(),
+        transaction_repository=transaction_repository,
+        user_repository=FakeUserRepository(),
+        wallet_repository=wallet_repository,
+    )
+
+    result = await service.process_airtime_purchase(transaction=transaction)
+
+    assert result["status"] == "failed"
+    assert wallet_repository.wallet.available_balance == Decimal("1000.00")
+    assert wallet_repository.wallet.ledger_balance == Decimal("1000.00")
+    metadata = json.loads(transaction.metadata_payload)
+    assert metadata["reversal_applied"] is True
+    with pytest.raises(PaymentException, match="Use the retry operation"):
+        await service.process_airtime_purchase(transaction=transaction)
+    assert service.provider_manager.calls == 1
+
+    retry_result = await service.retry_airtime_purchase(transaction=transaction)
+    assert retry_result["status"] == "failed"
+    assert service.provider_manager.calls == 2
+    assert wallet_repository.wallet.available_balance == Decimal("1000.00")
+    assert wallet_repository.wallet.ledger_balance == Decimal("1000.00")

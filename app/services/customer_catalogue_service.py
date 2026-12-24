@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.catalogue import CustomerQuote
 from app.repositories.catalogue_repository import CatalogueRepository
 from app.schemas.customer_catalogue_schema import QuoteCreateRequest
+from app.services.catalogue_purchase_service import CataloguePurchaseService
 
 
 QUOTE_TTL = timedelta(minutes=30)
@@ -96,6 +97,7 @@ class CustomerCatalogueService:
     ) -> tuple[CustomerQuote, bool]:
         key = self._normalize_idempotency_key(idempotency_key)
         fingerprint = self._request_fingerprint(payload)
+        expired_replay = False
         try:
             async with self.session.begin():
                 await self.repository.lock_customer_quote_scope(
@@ -111,68 +113,77 @@ class CustomerCatalogueService:
                     replay = self._replay(existing, fingerprint)
                     if replay.status == "expired":
                         await self.repository.save(replay)
-                        raise QuoteConflict("The quote for this Idempotency-Key has expired.")
-                    return replay, False
+                        expired_replay = True
+                    else:
+                        return replay, False
 
-                product = await self.repository.get_public_product(payload.product_id)
-                if product is None:
-                    raise CustomerCatalogueNotFound("Customer product was not found.")
+                if not expired_replay:
+                    product = await self.repository.get_public_product(payload.product_id)
+                    if product is None:
+                        raise CustomerCatalogueNotFound("Customer product was not found.")
 
-                self._validate_product_inputs(product, payload)
+                    if not CataloguePurchaseService.supports_family(product.family.code):
+                        raise QuoteNotSupported(
+                            f"{product.family.name} catalogue purchases are not currently supported."
+                        )
+                    self._validate_product_inputs(product, payload)
 
-                availability = await self.repository.get_public_availability([product.id])
-                state = self._availability_state(availability.get(product.id))
-                if state != "available":
-                    if state == "unknown":
-                        raise QuoteConflict("Provider availability is not confirmed for this product.")
-                    raise QuoteConflict("This product is not currently available.")
+                    availability = await self.repository.get_public_availability([product.id])
+                    state = self._availability_state(availability.get(product.id))
+                    if state != "available":
+                        if state == "unknown":
+                            raise QuoteConflict("Provider availability is not confirmed for this product.")
+                        raise QuoteConflict("This product is not currently available.")
 
-                await self.repository.lock_selling_price_scope(
-                    product_id=product.id,
-                    currency=payload.currency,
-                )
-                now = datetime.now(timezone.utc)
-                price = await self.repository.get_effective_price(
-                    product_id=product.id,
-                    currency=payload.currency,
-                    at=now,
-                )
-                if price is None:
-                    raise QuoteConflict("No effective customer selling price is configured for this product and currency.")
-                if price.pricing_method != "fixed_amount" or price.fixed_amount is None:
-                    raise QuoteNotSupported("Quotes are currently supported only for fixed-amount customer prices.")
-                if price.fixed_amount <= Decimal("0"):
-                    raise QuoteConflict("The configured customer selling price is not quoteable.")
+                    await self.repository.lock_selling_price_scope(
+                        product_id=product.id,
+                        currency=payload.currency,
+                    )
+                    now = datetime.now(timezone.utc)
+                    price = await self.repository.get_effective_price(
+                        product_id=product.id,
+                        currency=payload.currency,
+                        at=now,
+                    )
+                    if price is None:
+                        raise QuoteConflict("No effective customer selling price is configured for this product and currency.")
+                    if price.pricing_method != "fixed_amount" or price.fixed_amount is None:
+                        raise QuoteNotSupported("Quotes are currently supported only for fixed-amount customer prices.")
+                    if price.fixed_amount <= Decimal("0"):
+                        raise QuoteConflict("The configured customer selling price is not quoteable.")
 
-                quote = CustomerQuote(
-                    reference=f"QTE_{secrets.token_urlsafe(24)}",
-                    customer_id=customer_id,
-                    product_id=product.id,
-                    selling_price_id=price.id,
-                    product_code=product.code,
-                    product_name=product.name,
-                    family_code=product.family.code,
-                    family_name=product.family.name,
-                    currency=price.currency,
-                    amount=price.fixed_amount,
-                    price_revision=price.revision,
-                    face_value=payload.face_value if product.family.code == "gift_cards" else None,
-                    face_value_currency=(
-                        payload.face_value_currency if product.family.code == "gift_cards" else None
-                    ),
-                    card_type=payload.card_type if product.family.code == "gift_cards" else None,
-                    country=payload.country if product.family.code == "gift_cards" else None,
-                    status="active",
-                    idempotency_key=key,
-                    request_fingerprint=fingerprint,
-                    created_at=now,
-                    expires_at=now + QUOTE_TTL,
-                    updated_at=now,
-                )
-                await self.repository.add_quote(quote)
-                return quote, True
+                    quote = CustomerQuote(
+                        reference=f"QTE_{secrets.token_urlsafe(24)}",
+                        customer_id=customer_id,
+                        product_id=product.id,
+                        selling_price_id=price.id,
+                        product_code=product.code,
+                        product_name=product.name,
+                        family_code=product.family.code,
+                        family_name=product.family.name,
+                        currency=price.currency,
+                        amount=price.fixed_amount,
+                        price_revision=price.revision,
+                        face_value=payload.face_value if product.family.code == "gift_cards" else None,
+                        face_value_currency=(
+                            payload.face_value_currency if product.family.code == "gift_cards" else None
+                        ),
+                        card_type=payload.card_type if product.family.code == "gift_cards" else None,
+                        country=payload.country if product.family.code == "gift_cards" else None,
+                        status="active",
+                        idempotency_key=key,
+                        request_fingerprint=fingerprint,
+                        created_at=now,
+                        expires_at=now + QUOTE_TTL,
+                        updated_at=now,
+                    )
+                    await self.repository.add_quote(quote)
+                    return quote, True
+            if expired_replay:
+                raise QuoteConflict("The quote for this Idempotency-Key has expired.")
         except IntegrityError:
             await self.session.rollback()
+            expired_replay = False
             async with self.session.begin():
                 existing = await self.repository.get_quote_by_idempotency_key(
                     customer_id=customer_id,
@@ -184,8 +195,11 @@ class CustomerCatalogueService:
                 replay = self._replay(existing, fingerprint)
                 if replay.status == "expired":
                     await self.repository.save(replay)
-                    raise QuoteConflict("The quote for this Idempotency-Key has expired.")
-                return replay, False
+                    expired_replay = True
+                else:
+                    return replay, False
+            if expired_replay:
+                raise QuoteConflict("The quote for this Idempotency-Key has expired.")
 
     async def get_quote(self, *, customer_id: UUID, reference: str) -> CustomerQuote:
         async with self.session.begin():
@@ -218,7 +232,11 @@ class CustomerCatalogueService:
             "meter_type": product.meter_type,
             "card_country": product.card_country,
             "card_format": product.card_format,
-            "availability": cls._availability_state(availability),
+            "availability": (
+                cls._availability_state(availability)
+                if CataloguePurchaseService.supports_family(product.family.code)
+                else "unsupported"
+            ),
         }
 
     @staticmethod

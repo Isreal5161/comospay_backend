@@ -10,7 +10,11 @@ from sqlalchemy import Integer, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.provider import Provider
-from app.models.provider_acquisition_cost import ProviderAcquisitionCost, ProviderCostSnapshot
+from app.models.provider_acquisition_cost import (
+    ProviderAcquisitionCost,
+    ProviderCostEvidence,
+    ProviderCostSnapshot,
+)
 from app.models.transaction import Transaction
 
 
@@ -44,6 +48,18 @@ class ProviderAcquisitionCostRepository:
 
     async def get_provider(self, provider_id: UUID) -> Provider | None:
         return await self.session.get(Provider, provider_id)
+
+    async def get_transaction_by_reference(
+        self,
+        reference: str,
+        *,
+        lock: bool = False,
+    ) -> Transaction | None:
+        query = select(Transaction).where(Transaction.reference == reference)
+        if lock:
+            query = query.with_for_update()
+        result = await self.session.execute(query)
+        return result.scalar_one_or_none()
 
     async def list_providers(self) -> list[Provider]:
         result = await self.session.execute(select(Provider).order_by(Provider.name))
@@ -225,6 +241,217 @@ class ProviderAcquisitionCostRepository:
         if len(matches) > 1 and self._specificity(matches[0]) == self._specificity(matches[1]):
             raise ValueError("Multiple equally specific provider-cost configurations match this transaction time.")
         return matches[0] if matches else None
+
+    async def get_cost_evidence(
+        self,
+        evidence_id: UUID,
+        *,
+        lock: bool = False,
+    ) -> ProviderCostEvidence | None:
+        query = select(ProviderCostEvidence).where(ProviderCostEvidence.id == evidence_id)
+        if lock:
+            query = query.with_for_update()
+        result = await self.session.execute(query)
+        return result.scalar_one_or_none()
+
+    async def list_cost_evidence(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        evidence_class: str | None = None,
+        status: str | None = None,
+        provider_id: UUID | None = None,
+        service_type: str | None = None,
+    ) -> tuple[list[tuple[ProviderCostEvidence, Provider]], int]:
+        filters: list[Any] = []
+        if evidence_class:
+            filters.append(ProviderCostEvidence.evidence_class == evidence_class)
+        if status:
+            filters.append(ProviderCostEvidence.status == status)
+        if provider_id:
+            filters.append(ProviderCostEvidence.provider_id == provider_id)
+        if service_type:
+            filters.append(ProviderCostEvidence.service_type == service_type)
+        base = select(ProviderCostEvidence, Provider).join(
+            Provider, Provider.id == ProviderCostEvidence.provider_id
+        ).where(*filters)
+        count_result = await self.session.execute(
+            select(func.count()).select_from(
+                select(ProviderCostEvidence.id)
+                .where(*filters)
+                .subquery()
+            )
+        )
+        result = await self.session.execute(
+            base.order_by(
+                ProviderCostEvidence.created_at.desc(),
+                ProviderCostEvidence.id,
+            )
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        return list(result.all()), int(count_result.scalar_one() or 0)
+
+    async def create_cost_evidence(
+        self,
+        evidence: ProviderCostEvidence,
+    ) -> ProviderCostEvidence:
+        self.session.add(evidence)
+        await self.session.flush()
+        await self.session.refresh(evidence)
+        return evidence
+
+    async def save_cost_evidence(
+        self,
+        evidence: ProviderCostEvidence,
+    ) -> ProviderCostEvidence:
+        self.session.add(evidence)
+        await self.session.flush()
+        await self.session.refresh(evidence)
+        return evidence
+
+    async def get_actual_cost_evidence(
+        self,
+        transaction_id: UUID,
+        *,
+        lock: bool = False,
+    ) -> ProviderCostEvidence | None:
+        query = select(ProviderCostEvidence).where(
+            ProviderCostEvidence.transaction_id == transaction_id,
+            ProviderCostEvidence.evidence_class == "VERIFIED_ACTUAL",
+            ProviderCostEvidence.status == "verified",
+        )
+        if lock:
+            query = query.with_for_update()
+        result = await self.session.execute(query)
+        return result.scalar_one_or_none()
+
+    async def find_verified_contractual_evidence(
+        self,
+        *,
+        provider_id: UUID,
+        service_type: str,
+        network_identifier: str | None,
+        product_identifier: str | None,
+        currency: str,
+        at: datetime,
+    ) -> ProviderCostEvidence | None:
+        filters: list[Any] = [
+            ProviderCostEvidence.evidence_class == "VERIFIED_CONTRACTUAL",
+            ProviderCostEvidence.status == "verified",
+            ProviderCostEvidence.provider_id == provider_id,
+            ProviderCostEvidence.service_type == service_type,
+            ProviderCostEvidence.currency == currency,
+            ProviderCostEvidence.effective_from <= at,
+            or_(
+                ProviderCostEvidence.effective_until.is_(None),
+                ProviderCostEvidence.effective_until > at,
+            ),
+            or_(
+                ProviderCostEvidence.network_identifier.is_(None),
+                ProviderCostEvidence.network_identifier == network_identifier,
+            ),
+            or_(
+                ProviderCostEvidence.product_identifier.is_(None),
+                ProviderCostEvidence.product_identifier == product_identifier,
+            ),
+        ]
+        result = await self.session.execute(
+            select(ProviderCostEvidence)
+            .where(*filters)
+            .order_by(
+                (
+                    ProviderCostEvidence.product_identifier.is_not(None).cast(Integer)
+                    + ProviderCostEvidence.network_identifier.is_not(None).cast(Integer)
+                ).desc(),
+                ProviderCostEvidence.product_identifier.is_not(None).desc(),
+                ProviderCostEvidence.network_identifier.is_not(None).desc(),
+                ProviderCostEvidence.effective_from.desc(),
+            )
+            .limit(2)
+        )
+        matches = list(result.scalars().all())
+        if len(matches) > 1 and self._specificity(matches[0]) == self._specificity(matches[1]):
+            raise ValueError("Multiple equally specific verified contractual costs match this transaction time.")
+        return matches[0] if matches else None
+
+    async def overlapping_verified_contractual_evidence(
+        self,
+        evidence: ProviderCostEvidence,
+        *,
+        exclude_id: UUID | None = None,
+    ) -> ProviderCostEvidence | None:
+        filters: list[Any] = [
+            ProviderCostEvidence.evidence_class == "VERIFIED_CONTRACTUAL",
+            ProviderCostEvidence.status == "verified",
+            ProviderCostEvidence.provider_id == evidence.provider_id,
+            ProviderCostEvidence.service_type == evidence.service_type,
+            ProviderCostEvidence.network_identifier.is_(None)
+            if evidence.network_identifier is None
+            else ProviderCostEvidence.network_identifier == evidence.network_identifier,
+            ProviderCostEvidence.product_identifier.is_(None)
+            if evidence.product_identifier is None
+            else ProviderCostEvidence.product_identifier == evidence.product_identifier,
+            ProviderCostEvidence.currency == evidence.currency,
+            or_(
+                ProviderCostEvidence.effective_until.is_(None),
+                ProviderCostEvidence.effective_until > evidence.effective_from,
+            ),
+        ]
+        if evidence.effective_until is not None:
+            filters.append(ProviderCostEvidence.effective_from < evidence.effective_until)
+        if exclude_id is not None:
+            filters.append(ProviderCostEvidence.id != exclude_id)
+        result = await self.session.execute(
+            select(ProviderCostEvidence).where(*filters).with_for_update()
+        )
+        return result.scalars().first()
+
+    async def list_successful_transactions_for_cost_evidence(
+        self,
+        evidence: ProviderCostEvidence,
+    ) -> list[Transaction]:
+        transaction_types = _SERVICE_TRANSACTION_TYPES.get(evidence.service_type, set())
+        if not transaction_types:
+            return []
+        filters: list[Any] = [
+            Transaction.transaction_type.in_(transaction_types),
+            func.lower(Transaction.status).in_(_SUCCESS_STATUSES),
+            func.upper(Transaction.currency) == evidence.currency,
+            Transaction.created_at >= evidence.effective_from,
+        ]
+        if evidence.effective_until is not None:
+            filters.append(Transaction.created_at < evidence.effective_until)
+        result = await self.session.execute(
+            select(Transaction)
+            .where(*filters)
+            .order_by(Transaction.created_at, Transaction.id)
+        )
+        return list(result.scalars().all())
+
+    async def find_verified_cost_evidence(
+        self,
+        *,
+        transaction_id: UUID,
+        provider_id: UUID,
+        service_type: str,
+        network_identifier: str | None,
+        product_identifier: str | None,
+        currency: str,
+        at: datetime,
+    ) -> ProviderCostEvidence | None:
+        actual = await self.get_actual_cost_evidence(transaction_id)
+        if actual is not None:
+            return actual
+        return await self.find_verified_contractual_evidence(
+            provider_id=provider_id,
+            service_type=service_type,
+            network_identifier=network_identifier,
+            product_identifier=product_identifier,
+            currency=currency,
+            at=at,
+        )
 
     async def create_snapshot(self, snapshot: ProviderCostSnapshot) -> ProviderCostSnapshot:
         self.session.add(snapshot)
@@ -518,5 +745,7 @@ class ProviderAcquisitionCostRepository:
         return None
 
     @staticmethod
-    def _specificity(configuration: ProviderAcquisitionCost) -> int:
+    def _specificity(
+        configuration: ProviderAcquisitionCost | ProviderCostEvidence,
+    ) -> int:
         return int(configuration.product_identifier is not None) + int(configuration.network_identifier is not None)

@@ -23,7 +23,11 @@ from app.models.notification import Notification
 from app.models.otp import OTP
 from app.models.platform_income import PlatformIncome
 from app.models.platform_income_reversal import PlatformIncomeReversal
-from app.models.provider_acquisition_cost import ProviderAcquisitionCost, ProviderCostSnapshot
+from app.models.provider_acquisition_cost import (
+    ProviderAcquisitionCost,
+    ProviderCostEvidence,
+    ProviderCostSnapshot,
+)
 from app.models.provider import Provider
 from app.models.provider_log import ProviderLog
 from app.models.support import SupportMessage, SupportTicket
@@ -59,6 +63,7 @@ __all__ = [
     "PlatformIncome",
     "PlatformIncomeReversal",
     "ProviderAcquisitionCost",
+    "ProviderCostEvidence",
     "ProviderCostSnapshot",
     "Provider",
     "ProviderLog",

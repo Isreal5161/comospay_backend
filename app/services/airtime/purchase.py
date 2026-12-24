@@ -170,14 +170,37 @@ class AirtimePurchaseService:
         metadata_payload: str | None = None,
     ) -> dict[str, Any]:
         """Dispatch a pending airtime purchase to the provider and update its outcome."""
-        resolved = await self._resolve_transaction(transaction=transaction, reference=reference)
-        persisted_metadata = self._parse_metadata(resolved.metadata_payload)
-        catalogue_purchase = persisted_metadata.get("catalogue_purchase")
-        fulfilment_amount = str(resolved.amount)
-        if isinstance(catalogue_purchase, dict):
-            provider_name = str(catalogue_purchase.get("provider_code") or "")
-            network = str(catalogue_purchase.get("provider_network_identifier") or "")
-            fulfilment_amount = str(catalogue_purchase.get("fulfilment_amount") or resolved.amount)
+        transaction_reference = transaction.reference if transaction is not None else reference
+        if not transaction_reference:
+            raise ValidationException("Airtime purchase reference is required.")
+        async with self._transaction_scope():
+            resolved = await self.transaction_repository.get_by_reference_for_update(transaction_reference)
+            if resolved is None:
+                raise ValidationException("Airtime purchase reference was not found.")
+            if resolved.status in {"succeeded", "completed", "settled"}:
+                return await self._build_response(resolved)
+            if resolved.status not in {"pending", "processing"}:
+                raise PaymentException(
+                    detail="Only pending airtime purchases can be dispatched. Use the retry operation for failed purchases."
+                )
+            persisted_metadata = self._parse_metadata(resolved.metadata_payload)
+            catalogue_purchase = persisted_metadata.get("catalogue_purchase")
+            fulfilment_amount = str(resolved.amount)
+            if isinstance(catalogue_purchase, dict):
+                provider_name = str(catalogue_purchase.get("provider_code") or "")
+                network = str(catalogue_purchase.get("provider_network_identifier") or "")
+                fulfilment_amount = str(catalogue_purchase.get("fulfilment_amount") or resolved.amount)
+            if persisted_metadata.get("provider_attempted") is True:
+                raise PaymentException(
+                    detail="Airtime provider outcome is pending reconciliation. Do not retry this purchase."
+                )
+            persisted_metadata["provider_attempted"] = True
+            persisted_metadata["provider_outcome_uncertain"] = True
+            resolved.metadata_payload = self._serialize_metadata(persisted_metadata)
+            await self.transaction_repository.update_transaction(
+                resolved,
+                metadata_payload=resolved.metadata_payload,
+            )
 
         self.logger.info("airtime_purchase_provider_execution", extra={"reference": resolved.reference})
         try:
@@ -192,14 +215,22 @@ class AirtimePurchaseService:
                 )
             )
         except Exception as exc:
-            await self._handle_provider_failure(transaction=resolved, reason=str(exc))
-            raise PaymentException(detail=str(exc)) from exc
+            await self._mark_provider_outcome_pending(transaction=resolved)
+            self.logger.error(
+                "airtime_purchase_provider_outcome_uncertain",
+                extra={"reference": resolved.reference, "error_type": type(exc).__name__},
+            )
+            raise PaymentException(
+                detail="Airtime provider outcome could not be confirmed. Check transaction status before retrying."
+            ) from exc
 
         status = self._normalize_status(provider_response.get("status"))
         async with self._transaction_scope():
-            transaction_record = await self.transaction_repository.get_by_reference(resolved.reference)
+            transaction_record = await self.transaction_repository.get_by_reference_for_update(resolved.reference)
             if transaction_record is None:
                 raise ValidationException("Purchase transaction was not found.")
+            if transaction_record.status in {"succeeded", "completed", "settled"}:
+                return await self._build_response(transaction_record)
 
             transaction_record.status = status
             transaction_record.provider_name = provider_response.get("provider") or provider_name or transaction_record.provider_name
@@ -208,10 +239,19 @@ class AirtimePurchaseService:
             transaction_record.external_reference = transaction_record.provider_reference
             transaction_record.metadata_payload = self._serialize_metadata(
                 {
-                **self._parse_metadata(transaction_record.metadata_payload),
+                    **self._parse_metadata(transaction_record.metadata_payload),
                     "provider_response": provider_response,
                     "phone_number": self._extract_phone_number(transaction_record),
                     "attempted": True,
+                    "provider_attempted": status not in {"failed", "cancelled", "reversed"},
+                    "provider_outcome_uncertain": status not in {
+                        "succeeded",
+                        "completed",
+                        "settled",
+                        "failed",
+                        "cancelled",
+                        "reversed",
+                    },
                 }
             )
             transaction_record = await self.transaction_repository.update_transaction(
@@ -228,7 +268,24 @@ class AirtimePurchaseService:
                 await self.cost_snapshot_service.capture_successful_transaction(transaction_record)
 
             if status in {"failed", "cancelled", "reversed"}:
-                await self._handle_provider_failure(transaction=transaction_record, reason=provider_response.get("message") or "Provider reported a failed airtime purchase.")
+                reason = provider_response.get("message") or "Provider reported a failed airtime purchase."
+                await self._reverse_wallet_debit(transaction=transaction_record, reason=reason)
+                transaction_record.status = "reversed" if status == "reversed" else "failed"
+                metadata = self._parse_metadata(transaction_record.metadata_payload)
+                metadata.update(
+                    {
+                        "failure_reason": reason,
+                        "provider_attempted": False,
+                        "provider_outcome_uncertain": False,
+                        "reversed": metadata.get("reversal_applied") is True,
+                    }
+                )
+                transaction_record.metadata_payload = self._serialize_metadata(metadata)
+                await self.transaction_repository.update_transaction(
+                    transaction_record,
+                    status=transaction_record.status,
+                    metadata_payload=transaction_record.metadata_payload,
+                )
             elif status in {"succeeded", "completed", "settled"}:
                 self.logger.info("airtime_purchase_succeeded", extra={"reference": transaction_record.reference})
             else:
@@ -238,13 +295,29 @@ class AirtimePurchaseService:
 
     async def reverse_airtime_purchase(self, *, transaction: Transaction | None = None, reference: str | None = None, reason: str | None = None) -> dict[str, Any]:
         """Reverse a purchased airtime transaction and restore the debited wallet balance when applicable."""
-        resolved = await self._resolve_transaction(transaction=transaction, reference=reference)
+        transaction_reference = transaction.reference if transaction is not None else reference
+        if not transaction_reference:
+            raise ValidationException("Airtime purchase reference is required.")
         async with self._transaction_scope():
+            resolved = await self.transaction_repository.get_by_reference_for_update(transaction_reference)
+            if resolved is None:
+                raise ValidationException("Airtime purchase reference was not found.")
             if resolved.status in {"reversed", "cancelled"}:
                 return await self._build_response(resolved)
             await self._reverse_wallet_debit(transaction=resolved, reason=reason or "airtime_purchase_reversed")
+            if self.cost_snapshot_service is not None:
+                await self.cost_snapshot_service.reverse_transaction_income(
+                    resolved,
+                    event_reference=f"airtime-reversal:{resolved.reference}",
+                    source_reference=reason or "airtime_purchase_reversed",
+                )
             resolved.status = "reversed"
-            resolved.metadata_payload = self._serialize_metadata({"reversal_reason": reason or "airtime_purchase_reversed"})
+            resolved.metadata_payload = self._serialize_metadata(
+                {
+                    **self._parse_metadata(resolved.metadata_payload),
+                    "reversal_reason": reason or "airtime_purchase_reversed",
+                }
+            )
             resolved = await self.transaction_repository.update_transaction(resolved, status=resolved.status, metadata_payload=resolved.metadata_payload)
             self.logger.info("airtime_purchase_reversed", extra={"reference": resolved.reference})
             return await self._build_response(resolved)
@@ -259,13 +332,33 @@ class AirtimePurchaseService:
         metadata_payload: str | None = None,
     ) -> dict[str, Any]:
         """Retry a failed or pending airtime purchase after restoring the wallet debit state if needed."""
-        resolved = await self._resolve_transaction(transaction=transaction, reference=reference)
-        if resolved.status in {"succeeded", "completed", "settled"}:
-            return await self._build_response(resolved)
-
-        wallet = await self._get_wallet_for_transaction(resolved)
-        if resolved.status in {"failed", "cancelled", "reversed"}:
-            await self._debit_wallet(transaction=resolved, wallet=wallet, amount=resolved.amount)
+        transaction_reference = transaction.reference if transaction is not None else reference
+        if not transaction_reference:
+            raise ValidationException("Airtime purchase reference is required.")
+        async with self._transaction_scope():
+            resolved = await self.transaction_repository.get_by_reference_for_update(transaction_reference)
+            if resolved is None:
+                raise ValidationException("Airtime purchase reference was not found.")
+            if resolved.status in {"succeeded", "completed", "settled"}:
+                return await self._build_response(resolved)
+            metadata = self._parse_metadata(resolved.metadata_payload)
+            if resolved.status == "pending" and metadata.get("provider_attempted") is True:
+                raise PaymentException(
+                    detail="Airtime provider outcome is pending reconciliation. Do not retry this purchase."
+                )
+            if resolved.status in {"failed", "cancelled", "reversed"}:
+                wallet = await self._get_wallet_for_transaction(resolved)
+                await self._debit_wallet(transaction=resolved, wallet=wallet, amount=resolved.amount)
+                metadata = self._parse_metadata(resolved.metadata_payload)
+            resolved.status = "pending"
+            metadata["provider_attempted"] = False
+            metadata["provider_outcome_uncertain"] = False
+            resolved.metadata_payload = self._serialize_metadata(metadata)
+            await self.transaction_repository.update_transaction(
+                resolved,
+                status=resolved.status,
+                metadata_payload=resolved.metadata_payload,
+            )
         self.logger.info("airtime_purchase_retry", extra={"reference": resolved.reference, "status": resolved.status})
         return await self.process_airtime_purchase(
             transaction=resolved,
@@ -321,7 +414,7 @@ class AirtimePurchaseService:
     async def _get_wallet_for_transaction(self, transaction: Transaction) -> Wallet:
         if transaction.wallet_id is None:
             raise ValidationException("Transaction wallet was not found.")
-        wallet = await self.wallet_repository.get_by_id(transaction.wallet_id)
+        wallet = await self.wallet_repository.get_by_id_for_update(transaction.wallet_id)
         if wallet is None:
             raise ValidationException("Wallet was not found.")
         return wallet
@@ -357,6 +450,9 @@ class AirtimePurchaseService:
                 metadata={"source": "airtime_purchase_debit"},
             )
         metadata["debit_applied"] = True
+        metadata["reversal_applied"] = False
+        metadata["reversed"] = False
+        metadata.pop("reversal_reason", None)
         transaction.metadata_payload = self._serialize_metadata(metadata)
         await self.transaction_repository.update_transaction(transaction, metadata_payload=transaction.metadata_payload)
         self.logger.info("airtime_purchase_wallet_debited", extra={"reference": transaction.reference, "amount": str(amount)})
@@ -373,7 +469,7 @@ class AirtimePurchaseService:
             return
         if transaction.wallet_id is None:
             raise ValidationException("Wallet reference is missing for reversal.")
-        wallet = await self.wallet_repository.get_by_id(transaction.wallet_id)
+        wallet = await self.wallet_repository.get_by_id_for_update(transaction.wallet_id)
         if wallet is None:
             raise ValidationException("Wallet was not found for reversal.")
         opening_balance = wallet.available_balance
@@ -399,6 +495,12 @@ class AirtimePurchaseService:
                 status="POSTED",
                 metadata={"source": "airtime_purchase_reversal", "reason": reason},
             )
+        if self.cost_snapshot_service is not None:
+            await self.cost_snapshot_service.reverse_transaction_income(
+                transaction,
+                event_reference=f"airtime-refund:{transaction.reference}",
+                source_reference=reason,
+            )
         metadata["debit_applied"] = False
         metadata["reversal_applied"] = True
         metadata["reversal_reason"] = reason or "provider_failure"
@@ -406,16 +508,24 @@ class AirtimePurchaseService:
         await self.transaction_repository.update_transaction(transaction, metadata_payload=transaction.metadata_payload)
         self.logger.info("airtime_purchase_reversed", extra={"reference": transaction.reference, "reason": reason})
 
-    async def _handle_provider_failure(self, *, transaction: Transaction, reason: str) -> None:
+    async def _mark_provider_outcome_pending(self, *, transaction: Transaction) -> None:
         async with self._transaction_scope():
-            current = await self.transaction_repository.get_by_reference(transaction.reference)
+            current = await self.transaction_repository.get_by_reference_for_update(transaction.reference)
             if current is None:
                 raise ValidationException("Purchase transaction was not found.")
-            await self._reverse_wallet_debit(transaction=current, reason=reason)
-            current.status = "failed"
-            current.metadata_payload = self._serialize_metadata({"failure_reason": reason, "reversed": True})
-            await self.transaction_repository.update_transaction(current, status=current.status, metadata_payload=current.metadata_payload)
-            self.logger.warning("airtime_purchase_failed", extra={"reference": current.reference, "reason": reason})
+            if current.status in {"succeeded", "completed", "settled"}:
+                return
+            metadata = self._parse_metadata(current.metadata_payload)
+            metadata["provider_attempted"] = True
+            metadata["provider_outcome_uncertain"] = True
+            metadata["provider_error"] = "provider outcome could not be confirmed"
+            current.status = "pending"
+            current.metadata_payload = self._serialize_metadata(metadata)
+            await self.transaction_repository.update_transaction(
+                current,
+                status=current.status,
+                metadata_payload=current.metadata_payload,
+            )
 
     async def _resolve_transaction(self, *, transaction: Transaction | None, reference: str | None) -> Transaction:
         if transaction is not None:

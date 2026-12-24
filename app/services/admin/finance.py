@@ -482,10 +482,16 @@ class FinanceService:
             reversals = []
             if self.platform_income_repository is not None:
                 reversals = await self.platform_income_repository.get_reversals_for_income(record.id)
+            cost_source = (
+                "provider_actual_cost"
+                if record.cost_evidence_class == "VERIFIED_ACTUAL"
+                else "provider_contractual_cost"
+            )
             service_margin_evidence.append({
                 "service_category": record.income_category,
                 "status": record.status,
-                "cost_source": record.source_type,
+                "cost_source": cost_source,
+                "cost_evidence_class": record.cost_evidence_class,
                 "provider_identifier": record.provider_identifier,
                 "provider_reference": record.provider_reference,
                 "provider_cost_reference": record.source_reference,

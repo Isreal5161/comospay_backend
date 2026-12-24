@@ -711,6 +711,8 @@ class CatalogueAdministrationService:
             variant = await self.repository.get_variant_by_id(variant_id)
             if variant is None:
                 raise ValueError("Provider product variant was not found.")
+            if is_available and variant.sync_status != "succeeded":
+                raise ValueError("A provider variant cannot be enabled until a successful sync confirms availability.")
             previous = {"is_available": variant.is_available}
             variant.is_available = is_available
             await self.repository.save(variant)
