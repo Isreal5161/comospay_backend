@@ -40,7 +40,7 @@ class PlatformIncomeRepository:
         provider_cost_currency: str,
         provider_cost_reference: str,
         service_category: str,
-        cost_evidence_class: str = "VERIFIED_ACTUAL",
+        cost_evidence_class: str,
         recognized_at: datetime | None = None,
     ) -> PlatformIncome:
         provider_cost = Decimal(provider_cost)
@@ -396,6 +396,11 @@ class PlatformIncomeRepository:
         currency: str | None,
     ) -> list[Any]:
         filters: list[Any] = []
+        filters.append(
+            PlatformIncome.cost_evidence_class.in_(
+                ("VERIFIED_ACTUAL", "VERIFIED_CONTRACTUAL")
+            )
+        )
         if start_date is not None:
             filters.append(PlatformIncome.recognized_at >= start_date)
         if end_date is not None:

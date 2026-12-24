@@ -479,6 +479,7 @@ async def test_platform_income_repository_is_idempotent_for_repeat_processing(tr
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-001",
+        cost_evidence_class="VERIFIED_ACTUAL",
         recognized_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
     second = await repository.record_verified_service_margin(
@@ -487,6 +488,7 @@ async def test_platform_income_repository_is_idempotent_for_repeat_processing(tr
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-001",
+        cost_evidence_class="VERIFIED_ACTUAL",
         recognized_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
 
@@ -516,6 +518,7 @@ async def test_income_recognition_uses_callers_transaction_scope(transaction_ser
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-atomic",
+        cost_evidence_class="VERIFIED_ACTUAL",
     )
     await transaction_scope.rollback()
     await session.refresh(transaction)
@@ -535,6 +538,7 @@ async def test_finance_report_uses_persisted_retained_income_only(transaction_se
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-002",
+        cost_evidence_class="VERIFIED_ACTUAL",
         recognized_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
 
@@ -678,6 +682,7 @@ async def test_partial_and_full_income_reversals_are_idempotent_and_preserve_wal
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-reversals",
+        cost_evidence_class="VERIFIED_ACTUAL",
     )
 
     partial = await repository.record_reversal(
@@ -771,6 +776,7 @@ async def test_income_reversals_reject_unattributable_over_refund_and_currency(t
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-limited",
+        cost_evidence_class="VERIFIED_ACTUAL",
     )
 
     with pytest.raises(ValueError, match="cannot exceed"):
@@ -801,6 +807,7 @@ async def test_loss_margin_is_reported_as_cost_evidence_not_zero_revenue(transac
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="provider-cost-loss",
+        cost_evidence_class="VERIFIED_ACTUAL",
     )
 
     assert record.status == "loss"
@@ -834,6 +841,7 @@ async def test_platform_income_rejects_failed_transactions_and_currency_mismatch
             provider_cost_currency="NGN",
             service_category="airtime",
             provider_cost_reference="failed-provider-cost",
+            cost_evidence_class="VERIFIED_ACTUAL",
         )
 
     _set_verified_airtime_transaction(transaction)
@@ -844,6 +852,7 @@ async def test_platform_income_rejects_failed_transactions_and_currency_mismatch
             provider_cost_currency="USD",
             service_category="airtime",
             provider_cost_reference="wrong-currency-cost",
+            cost_evidence_class="VERIFIED_ACTUAL",
         )
 
 
@@ -876,6 +885,7 @@ async def test_revenue_totals_keep_currencies_separate(transaction_services):
         provider_cost_currency="NGN",
         service_category="airtime",
         provider_cost_reference="test-ngn-income",
+        cost_evidence_class="VERIFIED_ACTUAL",
     )
     await repository.record_verified_service_margin(
         transaction_id=usd_transaction.id,
@@ -883,6 +893,7 @@ async def test_revenue_totals_keep_currencies_separate(transaction_services):
         provider_cost_currency="USD",
         service_category="airtime",
         provider_cost_reference="test-usd-income",
+        cost_evidence_class="VERIFIED_ACTUAL",
     )
 
     totals = await repository.get_totals_by_currency()

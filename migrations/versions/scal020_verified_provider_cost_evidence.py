@@ -156,14 +156,14 @@ def upgrade() -> None:
         sa.Column(
             "cost_evidence_class",
             sa.String(length=40),
-            server_default="VERIFIED_ACTUAL",
+            server_default="UNAVAILABLE",
             nullable=False,
         ),
     )
     op.create_check_constraint(
         op.f("ck_platform_income_ck_platform_income_cost_evidence_class"),
         "platform_income",
-        "cost_evidence_class IN ('VERIFIED_ACTUAL', 'VERIFIED_CONTRACTUAL')",
+        "cost_evidence_class IN ('VERIFIED_ACTUAL', 'VERIFIED_CONTRACTUAL', 'ADMIN_CONFIGURED', 'UNAVAILABLE')",
     )
 
 

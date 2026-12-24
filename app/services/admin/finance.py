@@ -471,7 +471,12 @@ class FinanceService:
         trusted_income = []
         if self.platform_income_repository is not None:
             trusted_income = await self.platform_income_repository.get_for_transaction(transaction.id)
-        recognized_income = [record for record in trusted_income if str(record.status).lower() == "recognized"]
+        recognized_income = [
+            record
+            for record in trusted_income
+            if str(record.status).lower() == "recognized"
+            and record.cost_evidence_class in {"VERIFIED_ACTUAL", "VERIFIED_CONTRACTUAL"}
+        ]
         cost_snapshot = (
             await self.provider_cost_repository.get_transaction_snapshot(transaction.id)
             if self.provider_cost_repository is not None
@@ -482,11 +487,12 @@ class FinanceService:
             reversals = []
             if self.platform_income_repository is not None:
                 reversals = await self.platform_income_repository.get_reversals_for_income(record.id)
-            cost_source = (
-                "provider_actual_cost"
-                if record.cost_evidence_class == "VERIFIED_ACTUAL"
-                else "provider_contractual_cost"
-            )
+            cost_source = {
+                "VERIFIED_ACTUAL": "provider_actual_cost",
+                "VERIFIED_CONTRACTUAL": "provider_contractual_cost",
+                "ADMIN_CONFIGURED": "admin_configured_estimate",
+                "UNAVAILABLE": "unavailable",
+            }.get(record.cost_evidence_class, "unavailable")
             service_margin_evidence.append({
                 "service_category": record.income_category,
                 "status": record.status,

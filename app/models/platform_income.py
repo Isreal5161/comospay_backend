@@ -20,7 +20,7 @@ class PlatformIncome(Base):
         CheckConstraint("selling_amount > 0", name="ck_platform_income_selling_amount_positive"),
         CheckConstraint("provider_cost >= 0", name="ck_platform_income_provider_cost_non_negative"),
         CheckConstraint(
-            "cost_evidence_class IN ('VERIFIED_ACTUAL', 'VERIFIED_CONTRACTUAL')",
+            "cost_evidence_class IN ('VERIFIED_ACTUAL', 'VERIFIED_CONTRACTUAL', 'ADMIN_CONFIGURED', 'UNAVAILABLE')",
             name="ck_platform_income_cost_evidence_class",
         ),
         CheckConstraint(
@@ -109,9 +109,9 @@ class PlatformIncome(Base):
     cost_evidence_class: Mapped[str] = mapped_column(
         String(40),
         nullable=False,
-        default="VERIFIED_ACTUAL",
-        server_default="VERIFIED_ACTUAL",
-        doc="Verified actual or contractual cost evidence used for recognition.",
+        default="UNAVAILABLE",
+        server_default="UNAVAILABLE",
+        doc="Cost evidence classification; only verified classes support verified revenue.",
     )
     recognized_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
