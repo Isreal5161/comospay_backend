@@ -1166,6 +1166,15 @@ async def list_provider_setup(
     return await controller.list_provider_setup(admin_id=admin_id, request=request)
 
 
+@router.post("/providers/initialize", status_code=status.HTTP_200_OK)
+async def initialize_provider_identities(
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.initialize_provider_identities(admin_id=admin_id, request=request)
+
+
 @router.post("/providers", status_code=status.HTTP_201_CREATED)
 async def create_provider_identity(
     payload: ProviderCreate,
@@ -1178,6 +1187,16 @@ async def create_provider_identity(
         admin_id=admin_id,
         request=request,
     )
+
+
+@router.post("/providers/{provider_id}/test-connection", status_code=status.HTTP_200_OK)
+async def test_provider_connection(
+    provider_id: UUID,
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.test_provider_connection(provider_id, admin_id=admin_id, request=request)
 
 
 @router.post("/providers/{provider_id}/configure", status_code=status.HTTP_200_OK)

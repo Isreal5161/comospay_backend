@@ -1,17 +1,63 @@
 from __future__ import annotations
 
 import asyncio
+import smtplib
 import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from app.config.mail import (
+    SMTPConnectionCheckError,
     SMTPEmailProvider,
     SMTPWorkerCapacityError,
     shutdown_admin_smtp_executor,
     send_email_via_smtp,
 )
+
+
+@pytest.mark.asyncio
+async def test_smtp_health_check_uses_noop_and_never_sends_email() -> None:
+    provider = SMTPEmailProvider(
+        host="smtp.example.com",
+        port=587,
+        username="mailer",
+        password="secret",
+        from_email="noreply@example.com",
+    )
+    smtp_client = MagicMock()
+    smtp_client.noop.return_value = (250, b"OK")
+
+    with patch("app.config.mail.smtplib.SMTP") as smtp_factory:
+        smtp_factory.return_value.__enter__.return_value = smtp_client
+        result = await provider.health_check()
+
+    assert result == {"status": "healthy", "check_type": "smtp_noop"}
+    smtp_client.starttls.assert_called_once_with()
+    smtp_client.login.assert_called_once_with("mailer", "secret")
+    smtp_client.noop.assert_called_once_with()
+    smtp_client.sendmail.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_smtp_health_check_does_not_expose_rejected_credentials() -> None:
+    provider = SMTPEmailProvider(
+        host="smtp.example.com",
+        port=587,
+        username="mailer",
+        password="private-password",
+        from_email="noreply@example.com",
+    )
+    smtp_client = MagicMock()
+    smtp_client.login.side_effect = smtplib.SMTPAuthenticationError(535, b"rejected")
+
+    with patch("app.config.mail.smtplib.SMTP") as smtp_factory:
+        smtp_factory.return_value.__enter__.return_value = smtp_client
+        with pytest.raises(SMTPConnectionCheckError) as error:
+            await provider.health_check()
+
+    assert str(error.value) == "SMTP authentication was rejected."
+    assert "private-password" not in str(error.value)
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,10 @@ class SMTPWorkerCapacityError(RuntimeError):
     """Raised when no isolated Admin SMTP worker is available to start a send."""
 
 
+class SMTPConnectionCheckError(RuntimeError):
+    """Raised when the non-delivering SMTP connection check fails."""
+
+
 class SMTPEmailProvider:
     """SMTP-backed email provider that stays isolated to the mail configuration layer."""
 
@@ -97,6 +101,26 @@ class SMTPEmailProvider:
                 raise SMTPRecipientRefused("SMTP provider refused one or more recipients.") from None
             if refused_recipients:
                 raise SMTPRecipientRefused("SMTP provider refused one or more recipients.")
+
+    def _check_connection_sync(self) -> None:
+        self.validate_config()
+        try:
+            with smtplib.SMTP(self.host, self.port, timeout=self.timeout) as smtp_client:
+                if self.use_tls:
+                    smtp_client.starttls()
+                if self.username and self.password:
+                    smtp_client.login(self.username, self.password)
+                status, _ = smtp_client.noop()
+                if not 200 <= status < 300:
+                    raise SMTPConnectionCheckError("SMTP server rejected the no-op connection check.")
+        except smtplib.SMTPAuthenticationError:
+            raise SMTPConnectionCheckError("SMTP authentication was rejected.") from None
+        except (smtplib.SMTPException, OSError, TimeoutError):
+            raise SMTPConnectionCheckError("SMTP connection check failed.") from None
+
+    async def health_check(self) -> dict[str, str]:
+        await asyncio.to_thread(self._check_connection_sync)
+        return {"status": "healthy", "check_type": "smtp_noop"}
 
     async def send_email(
         self,

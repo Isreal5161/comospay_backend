@@ -3,7 +3,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 from uuid import UUID, uuid4
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -51,7 +53,7 @@ from app.services.catalogue_sync_service import CatalogueSyncService
 from app.services.auth.session_service import SessionService
 from app.services.auth.token_service import TokenService
 from app.routes import admin_routes
-from app.utils.exceptions import ValidationException
+from app.utils.exceptions import ProviderException, ValidationException
 
 
 @pytest_asyncio.fixture
@@ -217,6 +219,337 @@ async def test_provider_setup_resolves_missing_and_legacy_identities_without_exp
     serialized_setup = json.dumps(setup)
     assert "TEST_ONLY_SECRET_SENTINEL" not in serialized_setup
     assert "TEST_ONLY_METADATA_SENTINEL" not in serialized_setup
+
+
+@pytest.mark.asyncio
+async def test_provider_identity_initialization_is_idempotent_and_inactive(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    first = await service.initialize_provider_identities(admin_id=admin.id)
+    second = await service.initialize_provider_identities(admin_id=admin.id)
+
+    assert {item["code"] for item in first["created"]} == {
+        "aidapay",
+        "vtugate",
+        "sogo",
+        "clubconnect",
+        "vtung",
+        "flutterwave",
+        "smtp",
+    }
+    assert first["existing"] == []
+    assert second["created"] == []
+    assert {item["code"] for item in second["existing"]} == {
+        "aidapay",
+        "vtugate",
+        "sogo",
+        "clubconnect",
+        "vtung",
+        "flutterwave",
+        "smtp",
+    }
+    providers = await ProviderRepository(catalogue_admin_session).list_registered_providers()
+    assert len(providers) == 7
+    assert all(provider.is_active is False for provider in providers)
+    assert {provider.category for provider in providers} == {"VTU", "Gift Cards", "payment", "Email"}
+
+
+@pytest.mark.asyncio
+async def test_provider_setup_distinguishes_service_catalogue_and_connection_capabilities(
+    catalogue_admin_session,
+):
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    setup = await service.list_provider_setup()
+    by_code = {item["code"]: item for item in setup["items"]}
+
+    assert by_code["clubconnect"]["supported_categories"] == [
+        "airtime",
+        "data",
+        "electricity",
+        "tv",
+        "education",
+    ]
+    assert by_code["clubconnect"]["catalogue_categories"] == []
+    assert by_code["clubconnect"]["connection_test_supported"] is False
+    assert by_code["vtugate"]["supported_categories"] == [
+        "airtime",
+        "data",
+        "electricity",
+        "tv",
+        "education",
+    ]
+    assert by_code["vtugate"]["catalogue_categories"] == [
+        "airtime",
+        "data",
+        "electricity",
+    ]
+    assert by_code["vtung"]["supported_categories"] == []
+    assert by_code["vtung"]["connection_test_supported"] is False
+    assert by_code["flutterwave"]["supported_categories"] == ["payment"]
+    assert by_code["flutterwave"]["catalogue_categories"] == []
+    assert by_code["flutterwave"]["connection_test_supported"] is True
+    assert by_code["smtp"]["connection_test_supported"] is True
+
+
+@pytest.mark.asyncio
+async def test_smtp_connection_check_records_non_delivering_health_result(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="smtp",
+        name="SMTP",
+        category="Email",
+        status="active",
+        is_active=True,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    health_check = AsyncMock(return_value={"status": "healthy", "check_type": "smtp_noop"})
+    monkeypatch.setattr("app.services.admin.providers.SMTPEmailProvider.health_check", health_check)
+
+    result = await service.test_provider_connection(provider_id=str(provider.id), admin_id=admin.id)
+
+    assert result["status"] == "verified"
+    health_check.assert_awaited_once()
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    assert persisted.health_status == "healthy"
+    assert persisted.last_successful_check_at is not None
+
+
+@pytest.mark.asyncio
+async def test_legacy_healthy_status_without_successful_connection_timestamp_cannot_activate_provider(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="smtp",
+        name="SMTP",
+        category="Email",
+        status="active",
+        is_active=False,
+        health_status="healthy",
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+
+    with pytest.raises(ValidationException) as failure:
+        await service.configure_provider(
+            provider_id=str(provider.id),
+            admin_id=admin.id,
+            action="enable",
+        )
+
+    assert failure.value.error_code == "PROVIDER_CONNECTION_NOT_VERIFIED"
+
+
+@pytest.mark.asyncio
+async def test_provider_connection_test_records_verified_nonfinancial_check(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="aidapay",
+        name="AidaPay",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="sandbox",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.AidaPayProvider.health_check",
+        AsyncMock(return_value={"success": True, "data": {"balance": "must-not-be-returned"}}),
+    )
+
+    result = await service.test_provider_connection(provider_id=str(provider.id), admin_id=admin.id)
+
+    assert result["status"] == "verified"
+    assert result["check_type"] == "non_transactional_authentication_and_api_access"
+    assert "balance" not in json.dumps(result)
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    assert persisted.health_status == "healthy"
+    assert persisted.last_checked_at is not None
+    assert persisted.last_successful_check_at is not None
+    assert persisted.last_failed_check_at is None
+    assert persisted.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_failed_provider_connection_test_is_reported_and_recorded(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="vtugate",
+        name="VTUGate",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="sandbox",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.VTUGateProvider.health_check",
+        AsyncMock(return_value={"status": False, "message": "bad credentials"}),
+    )
+
+    with pytest.raises(ProviderException) as failure:
+        await service.test_provider_connection(provider_id=str(provider.id), admin_id=admin.id)
+
+    assert failure.value.status_code == 502
+    assert "bad credentials" not in failure.value.detail
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    assert persisted.health_status == "unhealthy"
+    assert persisted.last_checked_at is not None
+    assert persisted.last_failed_check_at is not None
+    assert persisted.last_successful_check_at is None
+    assert persisted.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_flutterwave_connection_check_uses_read_only_bank_list_and_hides_response(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="flutterwave",
+        name="Flutterwave",
+        category="payment",
+        status="inactive",
+        is_active=False,
+        environment="sandbox",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    list_banks = AsyncMock(
+        return_value=SimpleNamespace(
+            status="success",
+            data=[{"name": "Not returned to the caller"}],
+        )
+    )
+    close_client = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.admin.providers.FlutterwaveBankService.list_banks",
+        list_banks,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.FlutterwaveClient.close",
+        close_client,
+    )
+
+    result = await service.test_provider_connection(provider_id=str(provider.id), admin_id=admin.id)
+
+    assert result["status"] == "verified"
+    assert "Not returned to the caller" not in json.dumps(result)
+    list_banks.assert_awaited_once()
+    assert list_banks.await_args.kwargs == {"country": "NG"}
+    close_client.assert_awaited_once()
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    assert persisted.health_status == "healthy"
+    assert persisted.last_successful_check_at is not None
+
+
+def test_flutterwave_rejection_errors_are_actionable_without_echoing_provider_payloads():
+    assert ProviderAdministrationService._safe_connection_failure(
+        RuntimeError("Flutterwave API error 401")
+    ) == "Provider authentication was rejected. Verify the configured credentials and permissions."
+    assert ProviderAdministrationService._safe_connection_failure(
+        RuntimeError("Flutterwave API error 403")
+    ) == "Provider access was denied. Verify that the configured credentials have permission for this operation."
 
 
 @pytest.mark.asyncio

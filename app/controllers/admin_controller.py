@@ -1176,6 +1176,42 @@ class AdminController:
             success_message="Provider setup readiness retrieved successfully.",
         )
 
+    async def initialize_provider_identities(
+        self,
+        admin_id: UUID | None = None,
+        *,
+        request: Request,
+    ) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
+        return await self._execute(
+            action="initialize_provider_identities",
+            handler=self._resolve_handler("initialize_provider_identities"),
+            payload={
+                "admin_id": target_admin_id,
+                "request_id": getattr(request.state, "request_id", None),
+            },
+            success_message="Provider identities initialized without runtime credentials.",
+        )
+
+    async def test_provider_connection(
+        self,
+        provider_id: UUID,
+        admin_id: UUID | None = None,
+        *,
+        request: Request,
+    ) -> dict[str, Any]:
+        target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
+        return await self._execute(
+            action="test_provider_connection",
+            handler=self._resolve_handler("test_provider_connection"),
+            payload={
+                "provider_id": str(provider_id),
+                "admin_id": target_admin_id,
+                "request_id": getattr(request.state, "request_id", None),
+            },
+            success_message="Provider connectivity verified with a non-transactional operation.",
+        )
+
     async def create_provider_identity(
         self,
         payload: ProviderCreate,

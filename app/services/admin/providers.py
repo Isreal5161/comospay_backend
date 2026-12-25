@@ -1,23 +1,39 @@
 from __future__ import annotations
 
+import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select
 
+from app.config.mail import SMTPConnectionCheckError, SMTPEmailProvider
+from app.integrations.airtime.aidapay import AidaPayProvider
+from app.integrations.airtime.exceptions import ProviderTemporaryFailure, ProviderUnavailableError
+from app.integrations.airtime.vtugate import VTUGateProvider
+from app.integrations.giftcards.exceptions import SogoProviderUnavailableError
+from app.integrations.giftcards.sogo import SogoGiftCardProvider
+from app.integrations.payments.flutterwave.banks import FlutterwaveBankService
+from app.integrations.payments.flutterwave.client import FlutterwaveClient
+from app.integrations.payments.flutterwave.exceptions import FlutterwaveError
 from app.models.audit_log import AuditLog
+from app.models.catalogue import CatalogSyncRun
 from app.models.provider import Provider
 from app.repositories.admin_repository import AdminRepository
 from app.repositories.audit_log_repository import AuditLogRepository
 from app.repositories.provider_repository import ProviderRepository
 from app.services.provider.health import ProviderHealthService
 from app.services.provider.selector import ProviderSelector
-from app.services.provider_runtime_configuration import runtime_configuration_status
+from app.services.provider_runtime_configuration import (
+    runtime_configuration_status,
+    service_integration_statuses,
+)
 from app.schemas.provider_schema import ProviderCreate
 from app.utils.provider_identifiers import normalize_provider_identifier
-from app.utils.exceptions import AuthorizationException, ValidationException
+from app.utils.exceptions import AuthorizationException, ProviderException, ValidationException
 
 
 class ProviderAdministrationService:
@@ -28,6 +44,29 @@ class ProviderAdministrationService:
         "vtugate": "VTUGate",
         "sogo": "Sogo",
         "clubconnect": "ClubKonnect",
+        "vtung": "VTU.ng",
+        "flutterwave": "Flutterwave",
+        "smtp": "SMTP",
+    }
+    _SELECTOR_CATEGORIES = {
+        "aidapay": "VTU",
+        "vtugate": "VTU",
+        "clubconnect": "VTU",
+        "vtung": "VTU",
+        "sogo": "Gift Cards",
+        "flutterwave": "payment",
+        "smtp": "Email",
+    }
+    _CONNECTION_TESTS = {"aidapay", "vtugate", "sogo", "flutterwave", "smtp"}
+    _ACTIVATION_SUPPORTED = {"aidapay", "vtugate", "sogo", "flutterwave", "smtp"}
+    _CATALOGUE_CATEGORIES = {
+        "aidapay": ["airtime", "data", "electricity", "tv"],
+        "vtugate": ["airtime", "data", "electricity"],
+        "clubconnect": [],
+        "vtung": [],
+        "sogo": ["gift_cards"],
+        "flutterwave": [],
+        "smtp": [],
     }
 
     def __init__(
@@ -72,6 +111,17 @@ class ProviderAdministrationService:
         if self.provider_repository is None:
             raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
         providers = await self.provider_repository.list_registered_providers()
+        latest_sync_by_provider: dict[UUID, CatalogSyncRun] = {}
+        provider_ids = [provider.id for provider in providers]
+        if provider_ids and self.session is not None:
+            result = await self.session.execute(
+                select(CatalogSyncRun)
+                .where(CatalogSyncRun.provider_id.in_(provider_ids))
+                .order_by(CatalogSyncRun.started_at.desc())
+            )
+            for run in result.scalars().all():
+                if run.provider_id is not None:
+                    latest_sync_by_provider.setdefault(run.provider_id, run)
         items = []
         for code, name in self._KNOWN_IDENTITIES.items():
             matches = [
@@ -87,6 +137,10 @@ class ProviderAdministrationService:
                 )
             provider = matches[0] if matches else None
             runtime = runtime_configuration_status(code)
+            if code == "clubconnect":
+                runtime["configuration_notes"].append(
+                    "Provider activation is blocked until its catalogue and connection response contracts are verified."
+                )
             items.append(
                 {
                     "id": str(provider.id) if provider else None,
@@ -97,10 +151,221 @@ class ProviderAdministrationService:
                     "is_active": bool(provider.is_active) if provider else False,
                     "environment": provider.environment if provider else None,
                     "supported_categories": self._supported_categories(code),
+                    "catalogue_categories": self._CATALOGUE_CATEGORIES[code],
+                    "connection_test_supported": code in self._CONNECTION_TESTS,
+                    "health_status": provider.health_status if provider else None,
+                    "last_checked_at": provider.last_checked_at.isoformat() if provider and provider.last_checked_at else None,
+                    "last_successful_check_at": (
+                        provider.last_successful_check_at.isoformat()
+                        if provider and provider.last_successful_check_at
+                        else None
+                    ),
+                    "last_failed_check_at": (
+                        provider.last_failed_check_at.isoformat()
+                        if provider and provider.last_failed_check_at
+                        else None
+                    ),
+                    "last_catalogue_sync_at": (
+                        latest_sync_by_provider[provider.id].started_at.isoformat()
+                        if provider and provider.id in latest_sync_by_provider
+                        else None
+                    ),
+                    "last_catalogue_sync_status": (
+                        latest_sync_by_provider[provider.id].status
+                        if provider and provider.id in latest_sync_by_provider
+                        else None
+                    ),
                     **runtime,
                 }
             )
-        return {"items": items}
+        return {
+            "items": items,
+            "service_integrations": service_integration_statuses(),
+        }
+
+    async def initialize_provider_identities(
+        self,
+        *,
+        admin_id: UUID,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if self.provider_repository is None or self.session is None:
+            raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
+
+        created: list[dict[str, str]] = []
+        existing: list[dict[str, str]] = []
+        async with self.session.begin():
+            await self._require_authorized_admin({"admin_id": admin_id})
+            for code, name in self._KNOWN_IDENTITIES.items():
+                provider = await self.provider_repository.get_provider_by_normalized_identifier(code)
+                if provider is not None:
+                    existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
+                    continue
+                provider = await self.provider_repository.create_provider(
+                    Provider(
+                        code=code,
+                        name=name,
+                        category=self._SELECTOR_CATEGORIES[code],
+                        description="Provider identity initialized without runtime credentials.",
+                        status="inactive",
+                        is_active=False,
+                        environment="sandbox",
+                        priority=0,
+                    )
+                )
+                created.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
+                await self._create_audit_log(
+                    actor_admin_id=admin_id,
+                    action="admin.provider.identity_initialized",
+                    description="Provider identity initialized without runtime credentials.",
+                    resource_id=str(provider.id),
+                    old_value={},
+                    new_value={"id": str(provider.id), "code": provider.code, "name": provider.name},
+                )
+        return {"created": created, "existing": existing}
+
+    async def test_provider_connection(
+        self,
+        *,
+        provider_id: str,
+        admin_id: UUID,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        if self.provider_repository is None or self.session is None:
+            raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
+
+        try:
+            provider_uuid = UUID(str(provider_id))
+        except (ValueError, TypeError) as exc:
+            raise ValidationException(detail="Provider identifier is invalid.", error_code="INVALID_PROVIDER_ID") from exc
+
+        async with self.session.begin():
+            await self._require_authorized_admin({"admin_id": admin_id})
+            provider = await self.provider_repository.get_provider_by_id(provider_uuid)
+            if provider is None:
+                raise ValidationException(detail="Provider not found.", error_code="PROVIDER_NOT_FOUND")
+            code = normalize_provider_identifier(provider.code or provider.name)
+            if code == "clubkonnect":
+                code = "clubconnect"
+            if code not in self._CONNECTION_TESTS:
+                raise ValidationException(
+                    detail="A verified, non-transactional connection test is not implemented for this provider.",
+                    error_code="PROVIDER_CONNECTION_TEST_UNSUPPORTED",
+                )
+            runtime = runtime_configuration_status(code)
+            if not runtime["runtime_configuration_ready"]:
+                missing = ", ".join(runtime["missing_configuration"])
+                raise ValidationException(
+                    detail=f"Provider runtime configuration is incomplete: {missing}.",
+                    error_code="PROVIDER_RUNTIME_CONFIGURATION_MISSING",
+                )
+            provider_code = code
+
+        failure_message: str | None = None
+        try:
+            verified = await self._run_connection_probe(provider_code)
+            if not verified:
+                failure_message = (
+                    "The provider responded, but its response did not confirm successful authentication."
+                )
+        except (
+            ProviderTemporaryFailure,
+            ProviderUnavailableError,
+            SogoProviderUnavailableError,
+            FlutterwaveError,
+            SMTPConnectionCheckError,
+        ) as exc:
+            failure_message = self._safe_connection_failure(exc)
+
+        checked_at = datetime.now(timezone.utc)
+        async with self.session.begin():
+            provider = await self.provider_repository.get_provider_by_id(provider_uuid)
+            if provider is None:
+                raise ValidationException(detail="Provider not found.", error_code="PROVIDER_NOT_FOUND")
+            previous = {
+                "health_status": provider.health_status,
+                "last_checked_at": provider.last_checked_at.isoformat() if provider.last_checked_at else None,
+            }
+            provider.health_status = "unhealthy" if failure_message else "healthy"
+            provider.last_checked_at = checked_at
+            if failure_message:
+                provider.last_failed_check_at = checked_at
+            else:
+                provider.last_successful_check_at = checked_at
+            await self.provider_repository.update_provider(
+                provider,
+                health_status=provider.health_status,
+                last_checked_at=checked_at,
+                last_successful_check_at=provider.last_successful_check_at,
+                last_failed_check_at=provider.last_failed_check_at,
+            )
+            await self._create_audit_log(
+                actor_admin_id=admin_id,
+                action="admin.provider.connection_tested",
+                description=(
+                    "Provider connection test failed."
+                    if failure_message
+                    else "Provider connectivity verified with a non-transactional operation."
+                ),
+                resource_id=str(provider.id),
+                old_value=previous,
+                new_value={
+                    "health_status": provider.health_status,
+                    "last_checked_at": checked_at.isoformat(),
+                },
+            )
+
+        if failure_message:
+            raise ProviderException(
+                detail=failure_message,
+                error_code="PROVIDER_CONNECTION_FAILED",
+            )
+        return {
+            "provider_id": str(provider_uuid),
+            "provider_code": provider_code,
+            "status": "verified",
+            "verified_at": checked_at.isoformat(),
+            "check_type": (
+                "smtp_starttls_noop"
+                if provider_code == "smtp"
+                else "non_transactional_authentication_and_api_access"
+            ),
+        }
+
+    async def _run_connection_probe(self, provider_code: str) -> bool:
+        if provider_code == "aidapay":
+            response = await AidaPayProvider().health_check()
+            return isinstance(response, dict) and response.get("success") is True
+        if provider_code == "vtugate":
+            response = await VTUGateProvider().health_check()
+            return isinstance(response, dict) and response.get("status") is True
+        if provider_code == "sogo":
+            response = await SogoGiftCardProvider().health_check()
+            return isinstance(response, dict) and response.get("status") == "healthy"
+        if provider_code == "flutterwave":
+            client = FlutterwaveClient()
+            try:
+                response = await FlutterwaveBankService(client=client).list_banks(country="NG")
+            finally:
+                await client.close()
+            return response.status == "success" and bool(response.data)
+        if provider_code == "smtp":
+            response = await SMTPEmailProvider().health_check()
+            return response.get("status") == "healthy"
+        return False
+
+    @staticmethod
+    def _safe_connection_failure(exc: Exception) -> str:
+        message = str(exc).casefold()
+        if "401" in message or any(marker in message for marker in ("auth", "unauthor", "credential")):
+            return "Provider authentication was rejected. Verify the configured credentials and permissions."
+        if "403" in message or "forbidden" in message:
+            return "Provider access was denied. Verify that the configured credentials have permission for this operation."
+        if "429" in message:
+            return "The provider rate-limited the connection check. Wait before retrying."
+        if any(marker in message for marker in ("timeout", "temporar", "unavailable", "connection")):
+            return "The provider endpoint is temporarily unavailable or could not be reached."
+        return "The provider connection test failed. Verify its credentials, endpoint, and API permissions."
 
     async def create_provider_identity(
         self,
@@ -129,7 +394,7 @@ class ProviderAdministrationService:
                 canonical_name = self._KNOWN_IDENTITIES.get(normalized_code)
                 if canonical_name is None:
                     raise ValidationException(
-                        detail="Only the configured catalogue providers can be registered through this setup flow.",
+                        detail="Only the supported provider identities can be registered through this setup flow.",
                         error_code="UNSUPPORTED_PROVIDER_IDENTITY",
                     )
                 if normalize_provider_identifier(payload.name) != normalized_code:
@@ -227,12 +492,25 @@ class ProviderAdministrationService:
         priority = update_fields.pop("priority", None)
         state_updates = self._extract_provider_state_updates(action=action, config=update_fields)
         if state_updates.get("is_active") is True or str(state_updates.get("status", "")).lower() == "active":
+            code = normalize_provider_identifier(provider.code or provider.name)
+            if code == "clubkonnect":
+                code = "clubconnect"
+            if code not in self._ACTIVATION_SUPPORTED:
+                raise ValidationException(
+                    detail="This provider adapter does not currently implement an activatable service.",
+                    error_code="PROVIDER_ADAPTER_UNAVAILABLE",
+                )
             runtime = runtime_configuration_status(provider.code)
             if not runtime["runtime_configuration_ready"]:
                 missing = ", ".join(runtime["missing_configuration"])
                 raise ValidationException(
                     detail=f"Provider runtime configuration is incomplete: {missing}.",
                     error_code="PROVIDER_RUNTIME_CONFIGURATION_MISSING",
+                )
+            if provider.health_status != "healthy" or provider.last_successful_check_at is None:
+                raise ValidationException(
+                    detail="Run a successful provider connection test before enabling this provider.",
+                    error_code="PROVIDER_CONNECTION_NOT_VERIFIED",
                 )
 
         async with self.session.begin():
@@ -302,6 +580,24 @@ class ProviderAdministrationService:
             "api_version": provider.api_version,
             "health_status": provider.health_status,
             "supported_categories": self._supported_categories(provider.code),
+            "catalogue_categories": self._CATALOGUE_CATEGORIES.get(
+                normalize_provider_identifier(provider.code),
+                [],
+            ),
+            "connection_test_supported": (
+                normalize_provider_identifier(provider.code) in self._CONNECTION_TESTS
+            ),
+            "last_checked_at": provider.last_checked_at.isoformat() if provider.last_checked_at else None,
+            "last_successful_check_at": (
+                provider.last_successful_check_at.isoformat()
+                if provider.last_successful_check_at
+                else None
+            ),
+            "last_failed_check_at": (
+                provider.last_failed_check_at.isoformat()
+                if provider.last_failed_check_at
+                else None
+            ),
             **runtime,
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
         }
@@ -313,9 +609,11 @@ class ProviderAdministrationService:
             normalized = "clubconnect"
         return {
             "aidapay": ["airtime", "data", "electricity", "tv"],
-            "vtugate": ["airtime", "data", "electricity"],
+            "vtugate": ["airtime", "data", "electricity", "tv", "education"],
             "sogo": ["gift_cards"],
-            "clubconnect": [],
+            "clubconnect": ["airtime", "data", "electricity", "tv", "education"],
+            "vtung": [],
+            "flutterwave": ["payment"],
         }.get(normalized, [])
 
     def _extract_provider_updates(self, config: dict[str, Any]) -> dict[str, Any]:
