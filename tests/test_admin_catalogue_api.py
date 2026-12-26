@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -12,6 +13,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -50,6 +52,7 @@ from app.services.admin.catalogue import CatalogueAdministrationService
 from app.services.admin.providers import ProviderAdministrationService
 from app.services.catalogue_service import CustomerSellingPriceService
 from app.services.catalogue_sync_service import CatalogueSyncService
+from app.utils.provider_identifiers import normalize_provider_identifier
 from app.services.auth.session_service import SessionService
 from app.services.auth.token_service import TokenService
 from app.routes import admin_routes
@@ -226,6 +229,19 @@ async def test_provider_identity_initialization_is_idempotent_and_inactive(
     catalogue_admin_session,
 ):
     admin = await _seed_admin(catalogue_admin_session)
+    smtp = Provider(
+        code="smtp",
+        name="smtp",
+        category="Email",
+        status="active",
+        is_active=True,
+        environment="production",
+        base_url="https://mail.example.test",
+        credential_ref="existing-smtp-credential",
+    )
+    catalogue_admin_session.add(smtp)
+    await catalogue_admin_session.commit()
+
     service = ProviderAdministrationService(
         provider_repository=ProviderRepository(catalogue_admin_session),
         admin_repository=AdminRepository(catalogue_admin_session),
@@ -234,6 +250,18 @@ async def test_provider_identity_initialization_is_idempotent_and_inactive(
     )
 
     first = await service.initialize_provider_identities(admin_id=admin.id)
+    await catalogue_admin_session.rollback()
+
+    persisted = await ProviderRepository(catalogue_admin_session).list_registered_providers()
+    assert len(persisted) == 7
+    persisted_smtp = next(provider for provider in persisted if provider.code == "smtp")
+    assert persisted_smtp.id == smtp.id
+    assert persisted_smtp.status == "active"
+    assert persisted_smtp.is_active is True
+    assert persisted_smtp.environment == "production"
+    assert persisted_smtp.base_url == "https://mail.example.test"
+    assert persisted_smtp.credential_ref == "existing-smtp-credential"
+
     second = await service.initialize_provider_identities(admin_id=admin.id)
 
     assert {item["code"] for item in first["created"]} == {
@@ -243,9 +271,8 @@ async def test_provider_identity_initialization_is_idempotent_and_inactive(
         "clubconnect",
         "vtung",
         "flutterwave",
-        "smtp",
     }
-    assert first["existing"] == []
+    assert {item["code"] for item in first["existing"]} == {"smtp"}
     assert second["created"] == []
     assert {item["code"] for item in second["existing"]} == {
         "aidapay",
@@ -258,8 +285,123 @@ async def test_provider_identity_initialization_is_idempotent_and_inactive(
     }
     providers = await ProviderRepository(catalogue_admin_session).list_registered_providers()
     assert len(providers) == 7
-    assert all(provider.is_active is False for provider in providers)
+    assert all(
+        not provider.is_active
+        for provider in providers
+        if provider.code != "smtp"
+    )
     assert {provider.category for provider in providers} == {"VTU", "Gift Cards", "payment", "Email"}
+    assert all(
+        provider.environment == "production"
+        for provider in providers
+    )
+
+
+@pytest.mark.asyncio
+async def test_startup_provider_identity_initialization_persists_inactive_records(
+    catalogue_admin_session,
+):
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    async with catalogue_admin_session.begin():
+        result = await service.initialize_provider_identities_on_startup()
+
+    assert {item["code"] for item in result["created"]} == {
+        "aidapay",
+        "vtugate",
+        "sogo",
+        "clubconnect",
+        "vtung",
+        "flutterwave",
+        "smtp",
+    }
+    await catalogue_admin_session.rollback()
+    providers = await ProviderRepository(catalogue_admin_session).list_registered_providers()
+    assert len(providers) == 7
+    assert all(provider.status == "inactive" for provider in providers)
+    assert all(provider.is_active is False for provider in providers)
+    assert all(provider.environment == "production" for provider in providers)
+    assert all(provider.health_status is None for provider in providers)
+    audit_rows = (
+        await catalogue_admin_session.scalars(
+            select(AuditLog).where(AuditLog.action == "system.provider.identity_initialized")
+        )
+    ).all()
+    assert len(audit_rows) == 7
+    assert all(item.actor_type == "system" for item in audit_rows)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_provider_identity_initialization_recovers_unique_conflicts():
+    class NestedTransaction:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class ConcurrentSession:
+        def begin_nested(self):
+            return NestedTransaction()
+
+    class RacingProviderRepository:
+        def __init__(self):
+            self.records: list[Provider] = []
+            self.first_lookups = 0
+            self.lookups_ready = asyncio.Event()
+            self.insert_lock = asyncio.Lock()
+
+        async def get_provider_by_normalized_identifier(self, identifier: str):
+            normalized = normalize_provider_identifier(identifier)
+            matches = [
+                item
+                for item in self.records
+                if normalize_provider_identifier(item.code) == normalized
+                or normalize_provider_identifier(item.name) == normalized
+            ]
+            match = matches[0] if matches else None
+            if normalized == "aidapay" and self.first_lookups < 2:
+                self.first_lookups += 1
+                if self.first_lookups == 2:
+                    self.lookups_ready.set()
+                await self.lookups_ready.wait()
+                return match
+            return match
+
+        async def create_provider(self, provider: Provider):
+            async with self.insert_lock:
+                if any(
+                    item.code == provider.code or item.name == provider.name
+                    for item in self.records
+                ):
+                    raise IntegrityError("INSERT", {}, Exception("unique constraint"))
+                if provider.id is None:
+                    provider.id = uuid4()
+                self.records.append(provider)
+                return provider
+
+    repository = RacingProviderRepository()
+    session = ConcurrentSession()
+
+    async def initialize():
+        service = ProviderAdministrationService(
+            provider_repository=repository,
+            session=session,
+        )
+        return await service.initialize_provider_identities_on_startup()
+
+    results = await asyncio.gather(initialize(), initialize())
+
+    assert len(repository.records) == 7
+    assert len({provider.code for provider in repository.records}) == 7
+    assert sum(len(result["created"]) for result in results) == 7
+    assert all(provider.status == "inactive" for provider in repository.records)
+    assert all(provider.is_active is False for provider in repository.records)
+    assert all(provider.environment == "production" for provider in repository.records)
 
 
 @pytest.mark.asyncio

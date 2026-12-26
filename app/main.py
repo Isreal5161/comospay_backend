@@ -22,7 +22,7 @@ except ImportError:  # pragma: no cover - compatibility fallback
         async def dispatch(self, request, call_next):
             return await call_next(request)
 
-from app.config.database import engine
+from app.config.database import AsyncSessionFactory, engine
 from app.config.redis import connect_redis, disconnect_redis
 from app.config.settings import settings
 from app.docs.openapi import configure_openapi
@@ -116,6 +116,7 @@ def create_app() -> FastAPI:
         """Initialize shared infrastructure dependencies."""
         await connect_redis()
         await _verify_database_connection()
+        await _initialize_provider_identities()
         # Start background worker for virtual account provisioning retries
         try:
             from app.jobs.virtual_account_retry_job import start_background_retry_worker
@@ -189,6 +190,30 @@ async def _verify_database_connection() -> None:
     """Ensure the configured database engine is reachable."""
     async with engine.begin() as connection:
         await connection.execute(text("SELECT 1"))
+
+
+async def _initialize_provider_identities() -> None:
+    """Persist known inactive provider identities before serving requests."""
+    from app.repositories.audit_log_repository import AuditLogRepository
+    from app.repositories.provider_repository import ProviderRepository
+    from app.services.admin.providers import ProviderAdministrationService
+
+    async with AsyncSessionFactory() as session:
+        service = ProviderAdministrationService(
+            provider_repository=ProviderRepository(session),
+            audit_repository=AuditLogRepository(session),
+            session=session,
+        )
+        async with session.begin():
+            result = await service.initialize_provider_identities_on_startup()
+
+    logger.info(
+        "Known provider identities initialized",
+        extra={
+            "created_count": len(result["created"]),
+            "existing_count": len(result["existing"]),
+        },
+    )
 
 
 def _get_cors_origins() -> list[str]:

@@ -221,6 +221,9 @@ def build_admin_catalogue_service(session, provider_manager) -> CatalogueAdminis
 @pytest.mark.parametrize(
     ("code", "name", "requested_identifier"),
     [
+        ("aidapay", "AidaPay", "aidapay"),
+        ("vtugate", "VTUGate", "vtugate"),
+        ("sogo", "Sogo", "sogo"),
         ("Aida Pay", "Aida Pay", "aidapay"),
         ("vtu_gate", "VTU Gate", "VTUGate"),
         ("clubkonnect", "ClubKonnect", "clubconnect"),
@@ -270,6 +273,30 @@ async def test_missing_provider_configuration_keeps_identity_and_retry_succeeds(
     assert retried.provider_id == provider.id
     assert manager.calls == [
         {"operation": "fetch_supported_networks", "preferred_provider": "aidapay"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_canonical_provider_lookup_sets_persistent_sync_run_id_before_discovery(session) -> None:
+    provider = await add_provider(session, "vtugate", "VTUGate")
+    manager = FakeProviderManager(
+        {
+            "fetch_services": {
+                "success": True,
+                "data": [{"provider_name": "MTN", "provider_code": "mtn-airtime"}],
+            },
+        }
+    )
+
+    run = await CatalogueSyncService(session, provider_manager=manager).sync_provider_catalogue(
+        "vtugate",
+        family_code="airtime",
+    )
+
+    assert run.provider_id == provider.id
+    assert run.status == "succeeded"
+    assert manager.calls == [
+        {"operation": "fetch_services", "preferred_provider": "vtugate", "service_type": "airtime"},
     ]
 
 
@@ -1216,6 +1243,18 @@ async def test_vtung_is_excluded_from_catalogue_sync_even_if_registered(session)
 
     with pytest.raises(ValueError, match="not enabled"):
         await service.sync_provider_catalogue("VTU.ng", family_code="data")
+
+    assert manager.calls == []
+    assert await session.scalar(select(func.count()).select_from(CatalogSyncRun)) == 0
+
+
+@pytest.mark.asyncio
+async def test_unknown_provider_code_fails_without_creating_a_sync_run(session) -> None:
+    manager = FakeProviderManager({})
+    service = CatalogueSyncService(session, provider_manager=manager)
+
+    with pytest.raises(ValueError, match="not enabled"):
+        await service.sync_provider_catalogue("unknown-provider", family_code="airtime")
 
     assert manager.calls == []
     assert await session.scalar(select(func.count()).select_from(CatalogSyncRun)) == 0

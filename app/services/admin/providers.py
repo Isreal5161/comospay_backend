@@ -204,41 +204,81 @@ class ProviderAdministrationService:
         existing: list[dict[str, str]] = []
         async with self.session.begin_nested():
             await self._require_authorized_admin({"admin_id": admin_id})
-            for code, name in self._KNOWN_IDENTITIES.items():
-                provider = await self.provider_repository.get_provider_by_normalized_identifier(code)
-                if provider is not None:
-                    existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
-                    continue
-                try:
-                    async with self.session.begin_nested():
-                        provider = await self.provider_repository.create_provider(
-                            Provider(
-                                code=code,
-                                name=name,
-                                category=self._SELECTOR_CATEGORIES[code],
-                                description="Provider identity initialized without runtime credentials.",
-                                status="inactive",
-                                is_active=False,
-                                environment="production",
-                                priority=0,
-                            )
+            created, existing = await self._ensure_known_provider_identities(actor_admin_id=admin_id)
+        await self.session.commit()
+        return {"created": created, "existing": existing}
+
+    async def initialize_provider_identities_on_startup(self) -> dict[str, list[dict[str, str]]]:
+        if self.provider_repository is None or self.session is None:
+            raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
+
+        async with self.session.begin_nested():
+            created, existing = await self._ensure_known_provider_identities()
+        return {"created": created, "existing": existing}
+
+    async def _ensure_known_provider_identities(
+        self,
+        *,
+        actor_admin_id: UUID | None = None,
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        repository = self.provider_repository
+        session = self.session
+        if repository is None or session is None:
+            raise ValidationException(detail="Provider persistence is unavailable.", error_code="PROVIDER_UNAVAILABLE")
+
+        created: list[dict[str, str]] = []
+        existing: list[dict[str, str]] = []
+        for code, name in self._KNOWN_IDENTITIES.items():
+            provider = await repository.get_provider_by_normalized_identifier(code)
+            if provider is not None:
+                existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
+                continue
+            try:
+                async with session.begin_nested():
+                    provider = await repository.create_provider(
+                        Provider(
+                            code=code,
+                            name=name,
+                            category=self._SELECTOR_CATEGORIES[code],
+                            description="Provider identity initialized without runtime credentials.",
+                            status="inactive",
+                            is_active=False,
+                            environment="production",
+                            priority=0,
                         )
-                except IntegrityError:
-                    provider = await self.provider_repository.get_provider_by_normalized_identifier(code)
-                    if provider is None:
-                        raise
-                    existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
-                    continue
-                created.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
+                    )
+            except IntegrityError:
+                provider = await repository.get_provider_by_normalized_identifier(code)
+                if provider is None:
+                    raise
+                existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
+                continue
+
+            identity = {"id": str(provider.id), "code": provider.code, "name": provider.name}
+            created.append(identity)
+            if actor_admin_id is not None:
                 await self._create_audit_log(
-                    actor_admin_id=admin_id,
+                    actor_admin_id=actor_admin_id,
                     action="admin.provider.identity_initialized",
                     description="Provider identity initialized without runtime credentials.",
                     resource_id=str(provider.id),
                     old_value={},
-                    new_value={"id": str(provider.id), "code": provider.code, "name": provider.name},
+                    new_value=identity,
                 )
-        return {"created": created, "existing": existing}
+            elif self.audit_repository is not None:
+                await self.audit_repository.create_audit_log(
+                    AuditLog(
+                        actor_type="system",
+                        action="system.provider.identity_initialized",
+                        category="admin_provider",
+                        description="Provider identity initialized without runtime credentials.",
+                        resource_type="provider",
+                        resource_id=str(provider.id),
+                        old_value="{}",
+                        new_value=json.dumps(identity),
+                    )
+                )
+        return created, existing
 
     async def test_provider_connection(
         self,

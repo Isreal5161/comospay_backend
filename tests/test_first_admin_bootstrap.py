@@ -418,6 +418,7 @@ async def test_fastapi_startup_does_not_run_first_admin_bootstrap(monkeypatch: p
 
     monkeypatch.setattr(app_main, "connect_redis", no_op)
     monkeypatch.setattr(app_main, "_verify_database_connection", no_op)
+    monkeypatch.setattr(app_main, "_initialize_provider_identities", no_op)
     monkeypatch.setattr(retry_job, "start_background_retry_worker", start_worker)
 
     def unexpected_bootstrap(*_: Any, **__: Any) -> None:
@@ -426,3 +427,34 @@ async def test_fastapi_startup_does_not_run_first_admin_bootstrap(monkeypatch: p
     monkeypatch.setattr(bootstrap_module, "_build_staff_service", unexpected_bootstrap)
     app = app_main.create_app()
     await app.router.startup()
+
+
+@pytest.mark.asyncio
+async def test_fastapi_startup_initializes_known_provider_identities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    async def connect_redis() -> None:
+        events.append("redis")
+
+    async def verify_database() -> None:
+        events.append("database")
+
+    async def initialize_providers() -> None:
+        events.append("providers")
+
+    async def start_worker(_: Any) -> None:
+        events.append("worker")
+
+    import app.jobs.virtual_account_retry_job as retry_job
+
+    monkeypatch.setattr(app_main, "connect_redis", connect_redis)
+    monkeypatch.setattr(app_main, "_verify_database_connection", verify_database)
+    monkeypatch.setattr(app_main, "_initialize_provider_identities", initialize_providers)
+    monkeypatch.setattr(retry_job, "start_background_retry_worker", start_worker)
+
+    app = app_main.create_app()
+    await app.router.startup()
+
+    assert events == ["redis", "database", "providers", "worker"]

@@ -184,8 +184,9 @@ alembic upgrade head
 
 **Recommended Approach:**
 1. The current migrations are already applied to your Supabase staging database
-2. Render startup will verify the database connection but will NOT run migrations automatically
-3. If new migrations are needed, run them locally against staging or via a separate Render job
+2. Render startup will verify the database connection and ensure known provider identity rows exist; newly created identities remain inactive and are not connection-tested
+3. Startup will NOT run migrations or call provider APIs automatically
+4. If new migrations are needed, run them locally against staging or via a separate Render job
 
 **Migration Status:** The database is ready for production/staging use. No destructive migrations are present.
 
