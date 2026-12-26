@@ -36,7 +36,7 @@ class ProviderCreate(ProviderBase):
     status: str | None = Field(default="active", max_length=50, description="Provider status.")
     is_active: bool | None = Field(default=True, description="Whether the provider is active.")
     environment: Literal["sandbox", "production"] = Field(
-        default="sandbox",
+        default="production",
         description="Provider runtime environment.",
     )
     priority: int | None = Field(default=0, ge=0, description="Provider priority.")

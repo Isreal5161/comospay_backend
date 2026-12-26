@@ -241,6 +241,13 @@ class CatalogueSyncService:
                 run.error_summary = "provider identity is registered but inactive"
                 await self.repository.save(run)
                 return run
+            if str(provider.environment).strip().lower() != "production":
+                run.status = "failed"
+                run.failure_code = "provider_production_environment_required"
+                run.completed_at = datetime.now(timezone.utc)
+                run.error_summary = "provider identity is not explicitly configured for production"
+                await self.repository.save(run)
+                return run
             if (
                 (self._uses_default_provider_manager and provider_key != "sogo")
                 or (self._uses_default_sogo_provider and provider_key == "sogo")

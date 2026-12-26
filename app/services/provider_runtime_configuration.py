@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 from urllib.parse import urlparse
 
@@ -26,9 +28,9 @@ _REQUIREMENTS: dict[str, tuple[tuple[str, str], ...]] = {
         ("SOGO_API_KEY", "sogo_api_key"),
     ),
     "clubconnect": (
-        ("CLUBKONNECT_API_KEY", "clubconnect_api_key"),
-        ("CLUBKONNECT_USER_ID", "clubconnect_user_id"),
-        ("CLUBKONNECT_BASE_URL", "clubconnect_base_url"),
+        ("CLUBCONNECT_API_KEY", "clubconnect_api_key"),
+        ("CLUBCONNECT_USER_ID", "clubconnect_user_id"),
+        ("CLUBCONNECT_BASE_URL", "clubconnect_base_url"),
     ),
     "vtung": (
         ("VTUNG_API_KEY", "vtung_api_key"),
@@ -170,6 +172,67 @@ def _configured(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _secret_value(value: Any) -> str:
+    if isinstance(value, SecretStr):
+        return value.get_secret_value()
+    return str(value).strip() if isinstance(value, str) else ""
+
+
+def _normalized_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().rstrip("/")
+    return normalized or None
+
+
+def production_configuration_fingerprint(
+    provider_identifier: str,
+    *,
+    settings_obj: Settings = settings,
+) -> str:
+    code = normalize_provider_identifier(provider_identifier)
+    if code == "clubkonnect":
+        code = "clubconnect"
+    values: dict[str, str] = {}
+    if code == "aidapay":
+        values = {
+            "endpoint": _normalized_url(settings_obj.aidapay_base_url) or "",
+            "api_key": _secret_value(settings_obj.aidapay_api_key),
+            "account_pin": _secret_value(settings_obj.aidapay_account_pin),
+        }
+    elif code == "vtugate":
+        values = {
+            "endpoint": _normalized_url(settings_obj.vtugate_base_url) or "",
+            "api_key": _secret_value(settings_obj.vtugate_api_key),
+        }
+    elif code == "sogo":
+        values = {
+            "endpoint": _normalized_url(settings_obj.sogo_api_base_url) or "",
+            "api_key": _secret_value(settings_obj.sogo_api_key),
+        }
+    elif code == "clubconnect":
+        values = {
+            "endpoint": _normalized_url(
+                settings_obj.clubconnect_base_url or settings_obj.clubkonnect_base_url
+            )
+            or "",
+            "api_key": _secret_value(
+                settings_obj.clubconnect_api_key or settings_obj.clubkonnect_api_key
+            ),
+            "user_id": str(
+                settings_obj.clubconnect_user_id or settings_obj.clubkonnect_user_id or ""
+            ),
+        }
+    elif code == "flutterwave":
+        base_url = settings_obj.flutterwave_base_url or settings_obj.flutterwave_api_url
+        values = {
+            "endpoint": _normalized_url(base_url) or "https://api.flutterwave.com/v3",
+            "secret_key": _secret_value(settings_obj.flutterwave_secret_key),
+        }
+    payload = json.dumps({"provider": code, "values": values}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def service_integration_statuses(
     *,
     settings_obj: Settings = settings,
@@ -213,6 +276,7 @@ def runtime_configuration_status(
     provider_identifier: str,
     *,
     settings_obj: Settings = settings,
+    provider_environment: str | None = None,
 ) -> dict[str, Any]:
     code = normalize_provider_identifier(provider_identifier)
     if code == "clubkonnect":
@@ -224,55 +288,150 @@ def runtime_configuration_status(
         )
         return {
             "runtime_configuration_ready": smtp_status["configuration_ready"],
+            "production_endpoint_validated": smtp_status["configuration_ready"],
+            "production_readiness_ready": (
+                provider_environment == "production" and smtp_status["configuration_ready"]
+            ),
+            "provider_environment": provider_environment,
             "missing_configuration": smtp_status["missing_configuration"],
             "configuration_notes": smtp_status["configuration_notes"],
+            "partner_approval_required": False,
+            "sandbox_fallback_blocked": False,
+            "unsupported_integration": False,
+        }
+    if code == "vtung":
+        return {
+            "runtime_configuration_ready": False,
+            "production_endpoint_validated": False,
+            "production_readiness_ready": False,
+            "provider_environment": provider_environment,
+            "missing_configuration": [],
+            "configuration_notes": [
+                "VTU.ng is a placeholder; health-check and catalogue implementations are not available.",
+            ],
+            "partner_approval_required": False,
+            "sandbox_fallback_blocked": True,
+            "unsupported_integration": True,
+        }
+    if code == "clubconnect":
+        return {
+            "runtime_configuration_ready": False,
+            "production_endpoint_validated": False,
+            "production_readiness_ready": False,
+            "provider_environment": provider_environment,
+            "missing_configuration": ["CLUBCONNECT_REST_V1_CONTRACT"],
+            "configuration_notes": [
+                "ClubKonnect is unsupported until the official documented REST v1 contract is reconciled.",
+                "Use CLUBCONNECT_* deployment variable names; CLUBKONNECT_* is only a legacy fallback.",
+            ],
+            "partner_approval_required": False,
+            "sandbox_fallback_blocked": True,
+            "unsupported_integration": True,
         }
     requirements = _REQUIREMENTS.get(code)
     if requirements is None:
         return {
             "runtime_configuration_ready": False,
+            "production_endpoint_validated": False,
+            "production_readiness_ready": False,
+            "provider_environment": provider_environment,
             "missing_configuration": ["Unsupported provider runtime configuration."],
             "configuration_notes": [],
+            "partner_approval_required": False,
+            "sandbox_fallback_blocked": True,
+            "unsupported_integration": True,
         }
 
     missing: list[str] = []
+    endpoint_validated = True
+    partner_approval_required = False
+    sandbox_fallback_blocked = False
     for label, attribute in requirements:
         value = getattr(settings_obj, attribute, None)
-        if attribute == "clubconnect_api_key" and not _configured(value):
-            value = getattr(settings_obj, "clubkonnect_api_key", None)
-        elif attribute == "clubconnect_user_id" and not _configured(value):
-            value = getattr(settings_obj, "clubkonnect_user_id", None)
-        elif attribute == "clubconnect_base_url" and not _configured(value):
-            value = getattr(settings_obj, "clubkonnect_base_url", None)
         if attribute == "sogo_api_key":
             if not _configured(value):
                 missing.append(label)
-            configured_url = getattr(settings_obj, "sogo_api_base_url", None)
-            if configured_url and configured_url not in {
-                "https://api.sogo.africa/v1",
-                "https://sandbox.sogo.africa/v1",
-            }:
-                missing.append("SOGO_API_BASE_URL (must be the documented live or sandbox endpoint)")
+            configured_url = _normalized_url(getattr(settings_obj, "sogo_api_base_url", None))
+            if configured_url is None:
+                missing.append("SOGO_API_BASE_URL (must explicitly match the documented live endpoint)")
+                endpoint_validated = False
+                sandbox_fallback_blocked = True
+            elif configured_url != "https://api.sogo.africa/v1":
+                missing.append("SOGO_API_BASE_URL (must match the documented live endpoint)")
+                endpoint_validated = False
+                sandbox_fallback_blocked = True
+            secret = _secret_value(value)
+            if secret and not secret.startswith("sogo_sk_live_"):
+                missing.append("SOGO_API_KEY (must use the live key prefix)")
+                sandbox_fallback_blocked = True
+            partner_approval_required = True
+            missing.append("SOGO_SELL_PARTNER_APPROVAL")
+        elif code == "aidapay" and attribute == "aidapay_base_url":
+            configured_url = _normalized_url(value)
+            if configured_url is None:
+                missing.append("AIDAPAY_BASE_URL")
+                endpoint_validated = False
+            elif configured_url != "https://aidapay.ng/api/v1":
+                missing.append("AIDAPAY_BASE_URL (must match the documented apex production endpoint)")
+                endpoint_validated = False
+        elif code == "vtugate" and attribute == "vtugate_base_url":
+            configured_url = _normalized_url(value)
+            if configured_url is None:
+                missing.append("VTUGATE_BASE_URL")
+                endpoint_validated = False
+            elif configured_url != "https://api.vtugate.com":
+                missing.append("VTUGATE_BASE_URL (must match the documented production endpoint)")
+                endpoint_validated = False
+        elif code == "flutterwave" and attribute == "flutterwave_secret_key":
+            secret = _secret_value(value)
+            if not secret:
+                missing.append(label)
+            elif "TEST" in secret.upper():
+                missing.append("FLUTTERWAVE_SECRET_KEY (must be a live secret key)")
         elif attribute.endswith("_base_url") and value and not _valid_http_url(value):
             missing.append(label + " (must be an HTTP(S) URL)")
         elif not _configured(value):
             missing.append(label)
 
+    if code == "flutterwave":
+        configured_base = _normalized_url(
+            getattr(settings_obj, "flutterwave_base_url", None)
+            or getattr(settings_obj, "flutterwave_api_url", None)
+        )
+        if configured_base is not None and configured_base not in {
+            "https://api.flutterwave.com",
+            "https://api.flutterwave.com/v3",
+        }:
+            missing.append("FLUTTERWAVE_BASE_URL/FLUTTERWAVE_API_URL (must match the documented production host)")
+            endpoint_validated = False
+
     notes: list[str] = [
-        "The recorded environment must match the deployment-configured provider endpoint and credentials."
+        "The recorded environment must match the deployment-configured provider endpoint and credentials.",
     ]
-    if code == "vtung":
-        notes.append("The VTU.ng adapter is a placeholder; purchase, catalogue, and health operations are not implemented.")
     if code == "flutterwave":
         notes.append("The connection check uses the read-only bank-list endpoint and does not test payment or transfer operations.")
-    if code == "sogo" and not _configured(getattr(settings_obj, "sogo_api_base_url", None)):
-        notes.append("Sogo uses its existing sandbox base URL default when no URL is configured.")
-    if code == "clubconnect":
-        notes.append("ClubKonnect catalogue synchronization remains deferred.")
+    elif code == "sogo":
+        notes.append("Sogo Sell API access requires explicit partner approval.")
+        if sandbox_fallback_blocked:
+            notes.append("Sandbox fallback is blocked for production readiness.")
+    elif code == "aidapay":
+        notes.append("The production endpoint must use the aidapay.ng apex host, not the www host.")
+    elif code == "vtugate":
+        notes.append("TV bouquet catalogue synchronization is not implemented.")
     return {
         "runtime_configuration_ready": not missing,
+        "production_endpoint_validated": endpoint_validated,
+        "production_readiness_ready": (
+            provider_environment == "production"
+            and endpoint_validated
+            and not missing
+        ),
+        "provider_environment": provider_environment,
         "missing_configuration": missing,
         "configuration_notes": notes,
+        "partner_approval_required": partner_approval_required,
+        "sandbox_fallback_blocked": sandbox_fallback_blocked,
+        "unsupported_integration": False,
     }
 
 
@@ -281,12 +440,17 @@ def catalogue_capability_status(
     family_code: str,
     *,
     settings_obj: Settings = settings,
+    provider_environment: str | None = None,
 ) -> dict[str, Any]:
     code = normalize_provider_identifier(provider_identifier)
     if code == "clubkonnect":
         code = "clubconnect"
     family = family_code.strip().lower()
-    runtime = runtime_configuration_status(code, settings_obj=settings_obj)
+    runtime = runtime_configuration_status(
+        code,
+        settings_obj=settings_obj,
+        provider_environment=provider_environment,
+    )
     supported = family in _SUPPORTED_CATEGORIES.get(code, [])
     return {
         **runtime,

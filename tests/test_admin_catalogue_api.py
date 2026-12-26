@@ -158,7 +158,7 @@ async def test_provider_setup_resolves_missing_and_legacy_identities_without_exp
     assert aidapay["code"] == "aidapay"
     assert aidapay["id"] is not None
     assert aidapay["category"] == "airtime"
-    assert aidapay["environment"] == "sandbox"
+    assert aidapay["environment"] == "production"
     assert aidapay["status"] == "inactive"
     assert aidapay["is_active"] is False
     assert vtugate["code"] == "vtugate"
@@ -347,6 +347,48 @@ async def test_smtp_connection_check_records_non_delivering_health_result(
 
 
 @pytest.mark.asyncio
+async def test_environment_change_invalidates_previous_connection_evidence(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="aidapay",
+        name="AidaPay",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+        health_status="healthy",
+        last_checked_at=datetime.now(timezone.utc),
+        last_successful_check_at=datetime.now(timezone.utc),
+    )
+    provider.metadata_payload = '{"cosmozpay_connection_fingerprint":"old"}'
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    await catalogue_admin_session.rollback()
+
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    await service.configure_provider(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+        action="update",
+        config={"environment": "sandbox"},
+    )
+
+    updated = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert updated is not None
+    assert updated.environment == "sandbox"
+    assert updated.health_status is None
+    assert updated.last_checked_at is None
+    assert updated.last_successful_check_at is None
+    assert "cosmozpay_connection_fingerprint" not in (updated.metadata_payload or "")
+
+
+@pytest.mark.asyncio
 async def test_legacy_healthy_status_without_successful_connection_timestamp_cannot_activate_provider(
     catalogue_admin_session,
     monkeypatch,
@@ -399,7 +441,7 @@ async def test_provider_connection_test_records_verified_nonfinancial_check(
         category="VTU",
         status="inactive",
         is_active=False,
-        environment="sandbox",
+        environment="production",
     )
     catalogue_admin_session.add(provider)
     await catalogue_admin_session.commit()
@@ -448,7 +490,7 @@ async def test_failed_provider_connection_test_is_reported_and_recorded(
         category="VTU",
         status="inactive",
         is_active=False,
-        environment="sandbox",
+        environment="production",
     )
     catalogue_admin_session.add(provider)
     await catalogue_admin_session.commit()
@@ -496,7 +538,7 @@ async def test_flutterwave_connection_check_uses_read_only_bank_list_and_hides_r
         category="payment",
         status="inactive",
         is_active=False,
-        environment="sandbox",
+        environment="production",
     )
     catalogue_admin_session.add(provider)
     await catalogue_admin_session.commit()

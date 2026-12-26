@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     # Payment Providers
     flutterwave_public_key: str | None = Field(default=None, alias="FLUTTERWAVE_PUBLIC_KEY")
     flutterwave_secret_key: SecretStr | None = Field(default=None, alias="FLUTTERWAVE_SECRET_KEY")
+    flutterwave_encryption_key: str | None = Field(default=None, alias="FLUTTERWAVE_ENCRYPTION_KEY")
     flutterwave_base_url: str | None = Field(default=None, alias="FLUTTERWAVE_BASE_URL")
     flutterwave_api_url: str | None = Field(default=None, alias="FLUTTERWAVE_API_URL")
     flutterwave_webhook_secret: SecretStr | None = Field(default=None, alias="FLUTTERWAVE_WEBHOOK_SECRET")

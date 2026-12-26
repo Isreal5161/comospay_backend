@@ -28,6 +28,7 @@ from app.repositories.provider_repository import ProviderRepository
 from app.services.provider.health import ProviderHealthService
 from app.services.provider.selector import ProviderSelector
 from app.services.provider_runtime_configuration import (
+    production_configuration_fingerprint,
     runtime_configuration_status,
     service_integration_statuses,
 )
@@ -175,6 +176,13 @@ class ProviderAdministrationService:
                         if provider and provider.id in latest_sync_by_provider
                         else None
                     ),
+                    "catalogue_retrieval_ready": (
+                        code in {"aidapay", "vtugate", "sogo"}
+                        and provider is not None
+                        and provider.environment == "production"
+                        and bool(runtime["runtime_configuration_ready"])
+                        and bool(runtime.get("production_endpoint_validated", True))
+                    ),
                     **runtime,
                 }
             )
@@ -194,25 +202,33 @@ class ProviderAdministrationService:
 
         created: list[dict[str, str]] = []
         existing: list[dict[str, str]] = []
-        async with self.session.begin():
+        async with self.session.begin_nested():
             await self._require_authorized_admin({"admin_id": admin_id})
             for code, name in self._KNOWN_IDENTITIES.items():
                 provider = await self.provider_repository.get_provider_by_normalized_identifier(code)
                 if provider is not None:
                     existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
                     continue
-                provider = await self.provider_repository.create_provider(
-                    Provider(
-                        code=code,
-                        name=name,
-                        category=self._SELECTOR_CATEGORIES[code],
-                        description="Provider identity initialized without runtime credentials.",
-                        status="inactive",
-                        is_active=False,
-                        environment="sandbox",
-                        priority=0,
-                    )
-                )
+                try:
+                    async with self.session.begin_nested():
+                        provider = await self.provider_repository.create_provider(
+                            Provider(
+                                code=code,
+                                name=name,
+                                category=self._SELECTOR_CATEGORIES[code],
+                                description="Provider identity initialized without runtime credentials.",
+                                status="inactive",
+                                is_active=False,
+                                environment="production",
+                                priority=0,
+                            )
+                        )
+                except IntegrityError:
+                    provider = await self.provider_repository.get_provider_by_normalized_identifier(code)
+                    if provider is None:
+                        raise
+                    existing.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
+                    continue
                 created.append({"id": str(provider.id), "code": provider.code, "name": provider.name})
                 await self._create_audit_log(
                     actor_admin_id=admin_id,
@@ -252,8 +268,13 @@ class ProviderAdministrationService:
                     detail="A verified, non-transactional connection test is not implemented for this provider.",
                     error_code="PROVIDER_CONNECTION_TEST_UNSUPPORTED",
                 )
+            if str(provider.environment).strip().lower() != "production":
+                raise ValidationException(
+                    detail="A provider must be explicitly configured for production before a live connection test.",
+                    error_code="PROVIDER_PRODUCTION_ENVIRONMENT_REQUIRED",
+                )
             runtime = runtime_configuration_status(code)
-            if not runtime["runtime_configuration_ready"]:
+            if not runtime["runtime_configuration_ready"] or not runtime.get("production_endpoint_validated", True):
                 missing = ", ".join(runtime["missing_configuration"])
                 raise ValidationException(
                     detail=f"Provider runtime configuration is incomplete: {missing}.",
@@ -292,12 +313,15 @@ class ProviderAdministrationService:
                 provider.last_failed_check_at = checked_at
             else:
                 provider.last_successful_check_at = checked_at
+            if not failure_message:
+                self._record_connection_fingerprint(provider)
             await self.provider_repository.update_provider(
                 provider,
                 health_status=provider.health_status,
                 last_checked_at=checked_at,
                 last_successful_check_at=provider.last_successful_check_at,
                 last_failed_check_at=provider.last_failed_check_at,
+                metadata_payload=provider.metadata_payload,
             )
             await self._create_audit_log(
                 actor_admin_id=admin_id,
@@ -489,6 +513,18 @@ class ProviderAdministrationService:
 
         old_payload = self._serialize_provider(provider)
         update_fields = self._extract_provider_updates(config)
+        connection_critical_change = (
+            "environment" in update_fields
+            and str(update_fields["environment"]).strip().lower()
+            != str(provider.environment).strip().lower()
+        ) or "api_version" in update_fields
+        if connection_critical_change:
+            provider.health_status = None
+            provider.last_checked_at = None
+            provider.last_successful_check_at = None
+            provider.last_failed_check_at = None
+            self._clear_connection_fingerprint(provider)
+            update_fields["metadata_payload"] = provider.metadata_payload
         priority = update_fields.pop("priority", None)
         state_updates = self._extract_provider_state_updates(action=action, config=update_fields)
         if state_updates.get("is_active") is True or str(state_updates.get("status", "")).lower() == "active":
@@ -500,8 +536,13 @@ class ProviderAdministrationService:
                     detail="This provider adapter does not currently implement an activatable service.",
                     error_code="PROVIDER_ADAPTER_UNAVAILABLE",
                 )
+            if str(provider.environment).strip().lower() != "production":
+                raise ValidationException(
+                    detail="A provider must be configured for production before activation.",
+                    error_code="PROVIDER_PRODUCTION_ENVIRONMENT_REQUIRED",
+                )
             runtime = runtime_configuration_status(provider.code)
-            if not runtime["runtime_configuration_ready"]:
+            if not runtime["runtime_configuration_ready"] or not runtime.get("production_endpoint_validated", True):
                 missing = ", ".join(runtime["missing_configuration"])
                 raise ValidationException(
                     detail=f"Provider runtime configuration is incomplete: {missing}.",
@@ -512,8 +553,13 @@ class ProviderAdministrationService:
                     detail="Run a successful provider connection test before enabling this provider.",
                     error_code="PROVIDER_CONNECTION_NOT_VERIFIED",
                 )
+            if not self._connection_evidence_matches_current_configuration(provider):
+                raise ValidationException(
+                    detail="The provider environment or runtime configuration changed after the successful connection check.",
+                    error_code="PROVIDER_CONNECTION_EVIDENCE_STALE",
+                )
 
-        async with self.session.begin():
+        async with self.session.begin_nested():
             updated = provider
             updated = await self._apply_provider_configuration(provider=updated, update_fields=update_fields)
 
@@ -598,6 +644,12 @@ class ProviderAdministrationService:
                 if provider.last_failed_check_at
                 else None
             ),
+            "catalogue_retrieval_ready": (
+                normalize_provider_identifier(provider.code) in {"aidapay", "vtugate", "sogo"}
+                and provider.environment == "production"
+                and bool(runtime["runtime_configuration_ready"])
+                and bool(runtime.get("production_endpoint_validated", True))
+            ),
             **runtime,
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
         }
@@ -664,6 +716,49 @@ class ProviderAdministrationService:
         if not update_fields:
             return provider
         return await self.provider_repository.update_provider(provider, **update_fields)
+
+    def _clear_connection_fingerprint(self, provider: Any) -> None:
+        existing: dict[str, Any] = {}
+        if isinstance(provider.metadata_payload, str) and provider.metadata_payload.strip():
+            try:
+                decoded = json.loads(provider.metadata_payload)
+                if isinstance(decoded, dict):
+                    existing = decoded
+            except json.JSONDecodeError:
+                existing = {}
+        existing.pop("cosmozpay_connection_fingerprint", None)
+        provider.metadata_payload = json.dumps(existing, sort_keys=True) if existing else None
+
+    def _connection_evidence_matches_current_configuration(self, provider: Any) -> bool:
+        if not isinstance(provider.metadata_payload, str) or not provider.metadata_payload.strip():
+            return False
+        try:
+            decoded = json.loads(provider.metadata_payload)
+        except json.JSONDecodeError:
+            return False
+        stored = decoded.get("cosmozpay_connection_fingerprint") if isinstance(decoded, dict) else None
+        if not isinstance(stored, str):
+            return False
+        code = normalize_provider_identifier(provider.code or provider.name)
+        if code == "clubkonnect":
+            code = "clubconnect"
+        current = production_configuration_fingerprint(code)
+        return stored == current
+
+    def _record_connection_fingerprint(self, provider: Any) -> None:
+        existing: dict[str, Any] = {}
+        if isinstance(provider.metadata_payload, str) and provider.metadata_payload.strip():
+            try:
+                decoded = json.loads(provider.metadata_payload)
+                if isinstance(decoded, dict):
+                    existing = decoded
+            except json.JSONDecodeError:
+                existing = {}
+        code = normalize_provider_identifier(provider.code or provider.name)
+        if code == "clubkonnect":
+            code = "clubconnect"
+        existing["cosmozpay_connection_fingerprint"] = production_configuration_fingerprint(code)
+        provider.metadata_payload = json.dumps(existing, sort_keys=True)
 
     async def _create_audit_log(
         self,
