@@ -11,13 +11,14 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from app.database.base import Base
+from app.controllers.admin_controller import AdminController, ProviderManagementRequest
 from app.integrations.airtime.exceptions import NoProviderAvailableError
 from app.models import (
     Admin,
@@ -50,13 +51,14 @@ from app.schemas.catalogue_admin_schema import (
 from app.schemas.provider_schema import ProviderCreate
 from app.services.admin.catalogue import CatalogueAdministrationService
 from app.services.admin.providers import ProviderAdministrationService
+from app.services.admin_service import AdminService
 from app.services.catalogue_service import CustomerSellingPriceService
 from app.services.catalogue_sync_service import CatalogueSyncService
 from app.utils.provider_identifiers import normalize_provider_identifier
 from app.services.auth.session_service import SessionService
 from app.services.auth.token_service import TokenService
 from app.routes import admin_routes
-from app.utils.exceptions import ProviderException, ValidationException
+from app.utils.exceptions import AuthorizationException, ProviderException, ValidationException
 
 
 @pytest_asyncio.fixture
@@ -127,6 +129,43 @@ async def _seed_admin(session) -> Admin:
     await session.flush()
     await session.commit()
     return admin
+
+
+def _admin_service_facade(provider_service) -> AdminService:
+    placeholder = SimpleNamespace()
+    return AdminService(
+        dashboard_service=placeholder,
+        user_service=placeholder,
+        kyc_service=placeholder,
+        wallet_service=placeholder,
+        transaction_service=placeholder,
+        payment_service=placeholder,
+        finance_service=placeholder,
+        fraud_service=placeholder,
+        provider_service=provider_service,
+        settings_service=placeholder,
+        audit_service=placeholder,
+        api_key_service=placeholder,
+        notification_service=placeholder,
+        monitoring_service=placeholder,
+        report_service=placeholder,
+        staff_service=placeholder,
+        support_service=placeholder,
+        security_service=placeholder,
+        session_service=placeholder,
+        product_service=placeholder,
+        marketing_service=placeholder,
+        merchant_service=placeholder,
+    )
+
+
+def _admin_request(admin_id: UUID, request_id: str = "provider-check-request") -> SimpleNamespace:
+    return SimpleNamespace(
+        state=SimpleNamespace(
+            auth_user=SimpleNamespace(identity_type="admin", user_id=str(admin_id), role="admin"),
+            request_id=request_id,
+        )
+    )
 
 
 @pytest.mark.asyncio
@@ -618,6 +657,424 @@ async def test_provider_connection_test_records_verified_nonfinancial_check(
     assert persisted.last_successful_check_at is not None
     assert persisted.last_failed_check_at is None
     assert persisted.is_active is False
+
+
+@pytest.mark.asyncio
+async def test_admin_service_facade_delegates_provider_connection_test():
+    provider_service = SimpleNamespace(
+        test_provider_connection=AsyncMock(return_value={"status": "verified"})
+    )
+    facade = _admin_service_facade(provider_service)
+    provider_id = str(uuid4())
+    admin_id = uuid4()
+
+    result = await facade.test_provider_connection(
+        provider_id=provider_id,
+        admin_id=admin_id,
+        request_id="connection-test-request",
+    )
+
+    assert result == {"status": "verified"}
+    provider_service.test_provider_connection.assert_awaited_once_with(
+        provider_id=provider_id,
+        admin_id=admin_id,
+        request_id="connection-test-request",
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_initialization_route_delegates_through_admin_facade():
+    provider_service = SimpleNamespace(
+        initialize_provider_identities=AsyncMock(
+            return_value={"created": [{"code": "aidapay"}], "existing": []}
+        )
+    )
+    admin_id = uuid4()
+    request = _admin_request(admin_id, request_id="initialization-request")
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    result = await admin_routes.initialize_provider_identities(
+        request=request,
+        controller=controller,
+    )
+
+    assert result["data"] == {"created": [{"code": "aidapay"}], "existing": []}
+    provider_service.initialize_provider_identities.assert_awaited_once_with(
+        admin_id=admin_id,
+        request_id="initialization-request",
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_initialization_route_rejects_non_writer_admin():
+    provider_service = SimpleNamespace(
+        initialize_provider_identities=AsyncMock(return_value={"created": [], "existing": []})
+    )
+    request = _admin_request(uuid4())
+    request.state.auth_user.role = "auditor"
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    with pytest.raises(HTTPException) as failure:
+        await admin_routes.initialize_provider_identities(
+            request=request,
+            controller=controller,
+        )
+
+    assert failure.value.status_code == 403
+    provider_service.initialize_provider_identities.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["update", "enable", "disable"])
+@pytest.mark.asyncio
+async def test_provider_configuration_and_state_changes_delegate_via_admin_facade(action):
+    provider_service = SimpleNamespace(
+        configure_provider=AsyncMock(return_value={"success": True, "data": {"status": action}})
+    )
+    admin_id = uuid4()
+    provider_id = uuid4()
+    config = {"description": "Reviewed by administrator"}
+    request = _admin_request(admin_id)
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    result = await admin_routes.configure_provider(
+        provider_id=str(provider_id),
+        payload=ProviderManagementRequest(action=action, config=config),
+        request=request,
+        controller=controller,
+    )
+
+    assert result["data"]["data"]["status"] == action
+    provider_service.configure_provider.assert_awaited_once_with(
+        provider_id=provider_id,
+        admin_id=admin_id,
+        action=action,
+        config=config,
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_configuration_route_rejects_non_writer_admin():
+    provider_service = SimpleNamespace(
+        configure_provider=AsyncMock(return_value={"success": True, "data": {}})
+    )
+    request = _admin_request(uuid4())
+    request.state.auth_user.role = "auditor"
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    with pytest.raises(HTTPException) as failure:
+        await admin_routes.configure_provider(
+            provider_id=str(uuid4()),
+            payload=ProviderManagementRequest(action="update", config={"description": "not allowed"}),
+            request=request,
+            controller=controller,
+        )
+
+    assert failure.value.status_code == 403
+    provider_service.configure_provider.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_provider_cost_snapshot_route_delegates_query_and_serialization_to_service():
+    service = SimpleNamespace(
+        list_snapshots=AsyncMock(
+            return_value={"items": [], "page": 2, "page_size": 10, "total": 0, "total_pages": 0}
+        )
+    )
+    request = _admin_request(uuid4())
+
+    result = await admin_routes.list_provider_cost_snapshots(
+        request=request,
+        page=2,
+        page_size=10,
+        service_type="DATA",
+        currency=None,
+        source_class="admin_configured",
+        service=service,
+    )
+
+    assert result["data"]["page"] == 2
+    service.list_snapshots.assert_awaited_once_with(
+        page=2,
+        page_size=10,
+        provider_id=None,
+        service_type="data",
+        currency=None,
+        source_class="ADMIN_CONFIGURED",
+        start_date=None,
+        end_date=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider_code", "provider_name", "adapter_path", "response"),
+    [
+        (
+            "aidapay",
+            "AidaPay",
+            "app.services.admin.providers.AidaPayProvider.health_check",
+            {"success": True},
+        ),
+        (
+            "vtugate",
+            "VTUGate",
+            "app.services.admin.providers.VTUGateProvider.health_check",
+            {"status": True},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_admin_controller_facade_reaches_mocked_provider_connection_adapter(
+    catalogue_admin_session,
+    monkeypatch,
+    provider_code,
+    provider_name,
+    adapter_path,
+    response,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code=provider_code,
+        name=provider_name,
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    await catalogue_admin_session.rollback()
+    provider_service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    adapter_check = AsyncMock(return_value=response)
+    monkeypatch.setattr(adapter_path, adapter_check)
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    result = await controller.test_provider_connection(
+        provider.id,
+        request=_admin_request(admin.id),
+    )
+
+    assert result["data"]["provider_id"] == str(provider.id)
+    assert result["data"]["provider_code"] == provider_code
+    assert result["data"]["status"] == "verified"
+    adapter_check.assert_awaited_once()
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    assert persisted.health_status == "healthy"
+    assert persisted.is_active is False
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("missing_provider", "PROVIDER_NOT_FOUND"),
+        ("invalid_configuration", "PROVIDER_RUNTIME_CONFIGURATION_MISSING"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_admin_controller_facade_returns_controlled_provider_test_errors(
+    catalogue_admin_session,
+    monkeypatch,
+    scenario,
+    expected_error,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider_id = uuid4()
+    if scenario == "invalid_configuration":
+        provider = Provider(
+            code="aidapay",
+            name="AidaPay",
+            category="VTU",
+            status="inactive",
+            is_active=False,
+            environment="production",
+        )
+        catalogue_admin_session.add(provider)
+        await catalogue_admin_session.commit()
+        await catalogue_admin_session.rollback()
+        provider_id = provider.id
+        monkeypatch.setattr(
+            "app.services.admin.providers.runtime_configuration_status",
+            lambda _code: {
+                "runtime_configuration_ready": False,
+                "production_endpoint_validated": False,
+                "missing_configuration": ["AIDAPAY_BASE_URL"],
+                "configuration_notes": [],
+            },
+        )
+    adapter_check = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(
+        "app.services.admin.providers.AidaPayProvider.health_check",
+        adapter_check,
+    )
+    provider_service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    with pytest.raises(ValidationException) as failure:
+        await controller.test_provider_connection(
+            provider_id,
+            request=_admin_request(admin.id),
+        )
+
+    assert failure.value.error_code == expected_error
+    adapter_check.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_provider_connection_test_rejects_invalid_provider_id(catalogue_admin_session):
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    with pytest.raises(ValidationException) as failure:
+        await service.test_provider_connection(
+            provider_id="not-a-provider-uuid",
+            admin_id=uuid4(),
+        )
+
+    assert failure.value.error_code == "INVALID_PROVIDER_ID"
+
+
+@pytest.mark.asyncio
+async def test_provider_connection_test_rejects_unsupported_provider_without_adapter_call(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="clubconnect",
+        name="ClubKonnect",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    await catalogue_admin_session.rollback()
+    probe = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.admin.providers.AidaPayProvider.health_check",
+        probe,
+    )
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    with pytest.raises(ValidationException) as failure:
+        await service.test_provider_connection(
+            provider_id=str(provider.id),
+            admin_id=admin.id,
+        )
+
+    assert failure.value.error_code == "PROVIDER_CONNECTION_TEST_UNSUPPORTED"
+    probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_admin_controller_facade_surfaces_provider_adapter_failure_without_attribute_error(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="vtugate",
+        name="VTUGate",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    await catalogue_admin_session.rollback()
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code: {
+            "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    adapter_check = AsyncMock(return_value={"status": False, "message": "provider denied"})
+    monkeypatch.setattr(
+        "app.services.admin.providers.VTUGateProvider.health_check",
+        adapter_check,
+    )
+    provider_service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    with pytest.raises(ProviderException) as failure:
+        await controller.test_provider_connection(
+            provider.id,
+            request=_admin_request(admin.id),
+        )
+
+    assert failure.value.error_code == "PROVIDER_CONNECTION_FAILED"
+    assert not isinstance(failure.value, AttributeError)
+    adapter_check.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_admin_controller_facade_keeps_provider_connection_authorization(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    provider = Provider(
+        code="aidapay",
+        name="AidaPay",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    await catalogue_admin_session.rollback()
+    adapter_check = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(
+        "app.services.admin.providers.AidaPayProvider.health_check",
+        adapter_check,
+    )
+    provider_service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    with pytest.raises(AuthorizationException):
+        await controller.test_provider_connection(
+            provider.id,
+            request=_admin_request(uuid4()),
+        )
+
+    adapter_check.assert_not_awaited()
 
 
 @pytest.mark.asyncio

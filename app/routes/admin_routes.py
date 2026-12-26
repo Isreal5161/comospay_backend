@@ -1206,7 +1206,13 @@ async def configure_provider(
     request: Request,
     controller: AdminController = Depends(get_admin_controller),
 ) -> dict[str, Any]:
-    return await controller.configure_provider(UUID(provider_id), payload, request=request)
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.configure_provider(
+        UUID(provider_id),
+        payload,
+        admin_id=admin_id,
+        request=request,
+    )
 
 
 @router.get("/settings", status_code=status.HTTP_200_OK)
@@ -1650,7 +1656,7 @@ async def list_provider_cost_snapshots(
     service: ProviderAcquisitionCostAdministrationService = Depends(get_provider_cost_administration_service),
 ) -> dict[str, Any]:
     _provider_cost_admin_identity(request)
-    rows, total = await service.repository.list_snapshots(
+    result = await service.list_snapshots(
         page=page,
         page_size=page_size,
         provider_id=provider_id,
@@ -1660,13 +1666,6 @@ async def list_provider_cost_snapshots(
         start_date=start_date,
         end_date=end_date,
     )
-    result = {
-        "items": [service._snapshot_data(snapshot, transaction) for snapshot, transaction in rows],
-        "page": page,
-        "page_size": page_size,
-        "total": total,
-        "total_pages": (total + page_size - 1) // page_size,
-    }
     return success_response(result, "Provider cost snapshots retrieved.")
 
 

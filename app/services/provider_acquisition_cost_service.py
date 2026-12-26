@@ -934,6 +934,22 @@ class ProviderAcquisitionCostAdministrationService:
             "total_pages": (total + page_size - 1) // page_size,
         }
 
+    async def list_snapshots(self, **filters: Any) -> dict[str, Any]:
+        page = filters.pop("page", 1)
+        page_size = filters.pop("page_size", 20)
+        rows, total = await self.repository.list_snapshots(
+            page=page,
+            page_size=page_size,
+            **filters,
+        )
+        return {
+            "items": [self._snapshot_data(snapshot, transaction) for snapshot, transaction in rows],
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": (total + page_size - 1) // page_size,
+        }
+
     async def report(self, **filters: Any) -> list[dict[str, Any]]:
         rows = await self.repository.finance_breakdown(**filters)
         return [

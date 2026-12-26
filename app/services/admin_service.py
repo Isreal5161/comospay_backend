@@ -255,11 +255,17 @@ class AdminService:
     async def list_provider_setup(self, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.list_provider_setup()
 
+    async def initialize_provider_identities(self, **payload: Any) -> dict[str, Any]:
+        return await self.provider_service.initialize_provider_identities(**payload)
+
     async def create_provider_identity(self, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.create_provider_identity(**payload)
 
     async def configure_provider(self, *, provider_id: str, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.configure_provider(provider_id=provider_id, **payload)
+
+    async def test_provider_connection(self, **payload: Any) -> dict[str, Any]:
+        return await self.provider_service.test_provider_connection(**payload)
 
     async def get_system_settings(self, **payload: Any) -> dict[str, Any]:
         return await self.settings_service.get_settings(**payload)
