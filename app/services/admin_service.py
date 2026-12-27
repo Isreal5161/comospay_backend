@@ -264,6 +264,12 @@ class AdminService:
     async def configure_provider(self, *, provider_id: str, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.configure_provider(provider_id=provider_id, **payload)
 
+    async def activate_provider(self, *, provider_id: str, **payload: Any) -> dict[str, Any]:
+        return await self.provider_service.activate_provider(provider_id=provider_id, **payload)
+
+    async def deactivate_provider(self, *, provider_id: str, **payload: Any) -> dict[str, Any]:
+        return await self.provider_service.deactivate_provider(provider_id=provider_id, **payload)
+
     async def test_provider_connection(self, **payload: Any) -> dict[str, Any]:
         return await self.provider_service.test_provider_connection(**payload)
 

@@ -1246,6 +1246,34 @@ class AdminController:
             success_message="Provider configuration updated successfully.",
         )
 
+    async def activate_provider(self, provider_id: UUID, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:
+        """Activate a provider only after independent backend validation."""
+        target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
+        return await self._execute(
+            action="activate_provider",
+            handler=self._resolve_handler("activate_provider"),
+            payload={
+                "admin_id": target_admin_id,
+                "provider_id": provider_id,
+                "request_id": getattr(request.state, "request_id", None),
+            },
+            success_message="Provider activated successfully.",
+        )
+
+    async def deactivate_provider(self, provider_id: UUID, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:
+        """Deactivate a provider with authorization and audit logging."""
+        target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)
+        return await self._execute(
+            action="deactivate_provider",
+            handler=self._resolve_handler("deactivate_provider"),
+            payload={
+                "admin_id": target_admin_id,
+                "provider_id": provider_id,
+                "request_id": getattr(request.state, "request_id", None),
+            },
+            success_message="Provider deactivated successfully.",
+        )
+
     async def get_system_settings(self, admin_id: UUID | None = None, *, request: Request) -> dict[str, Any]:
         """Handle system settings retrieval requests."""
         target_admin_id = self._resolve_effective_admin_id(admin_id=admin_id, request=request)

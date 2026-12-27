@@ -159,6 +159,7 @@ class ProviderAdministrationService:
                     "supported_categories": self._supported_categories(code),
                     "catalogue_categories": self._CATALOGUE_CATEGORIES[code],
                     "connection_test_supported": code in self._CONNECTION_TESTS,
+                    "activation_supported": code in self._ACTIVATION_SUPPORTED,
                     "health_status": provider.health_status if provider else None,
                     "connection_evidence_current": self._connection_evidence_is_current(provider),
                     "last_checked_at": provider.last_checked_at.isoformat() if provider and provider.last_checked_at else None,
@@ -411,6 +412,36 @@ class ProviderAdministrationService:
             ),
         }
 
+    async def activate_provider(
+        self,
+        *,
+        provider_id: str,
+        admin_id: UUID,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        _ = request_id
+        return await self.configure_provider(
+            provider_id=str(provider_id),
+            admin_id=admin_id,
+            action="enable",
+            config={},
+        )
+
+    async def deactivate_provider(
+        self,
+        *,
+        provider_id: str,
+        admin_id: UUID,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        _ = request_id
+        return await self.configure_provider(
+            provider_id=str(provider_id),
+            admin_id=admin_id,
+            action="disable",
+            config={},
+        )
+
     async def _run_connection_probe(self, provider_code: str) -> bool:
         if provider_code == "aidapay":
             response = await AidaPayProvider().health_check()
@@ -597,9 +628,19 @@ class ProviderAdministrationService:
         except (ValueError, TypeError) as exc:
             raise ValidationException(detail="Provider identifier is invalid.", error_code="INVALID_PROVIDER_ID") from exc
 
-        provider = await self.provider_repository.get_provider_by_id(provider_uuid)
+        if action in {"enable", "disable"}:
+            provider = await self.provider_repository.get_provider_by_id_for_update(provider_uuid)
+        else:
+            provider = await self.provider_repository.get_provider_by_id(provider_uuid)
         if provider is None:
             raise ValidationException(detail="Provider not found.", error_code="PROVIDER_NOT_FOUND")
+
+        if action == "disable" and not bool(provider.is_active) and str(provider.status).strip().lower() == "inactive":
+            return {
+                "success": True,
+                "data": self._serialize_provider(provider),
+                "meta": {"source": "admin.providers", "action": "disable", "already_inactive": True},
+            }
 
         old_payload = self._serialize_provider(provider)
         update_fields = self._extract_provider_updates(config)
@@ -613,10 +654,18 @@ class ProviderAdministrationService:
             provider.last_checked_at = None
             provider.last_successful_check_at = None
             provider.last_failed_check_at = None
+            provider.is_active = False
+            provider.status = "inactive"
             self._clear_connection_fingerprint(provider)
             update_fields["metadata_payload"] = provider.metadata_payload
+            update_fields["is_active"] = False
+            update_fields["status"] = "inactive"
         priority = update_fields.pop("priority", None)
-        state_updates = self._extract_provider_state_updates(action=action, config=update_fields)
+        state_updates = (
+            {}
+            if connection_critical_change and action == "update"
+            else self._extract_provider_state_updates(action=action, config=update_fields)
+        )
         if state_updates.get("is_active") is True or str(state_updates.get("status", "")).lower() == "active":
             code = normalize_provider_identifier(provider.code or provider.name)
             if code == "clubkonnect":
@@ -648,6 +697,12 @@ class ProviderAdministrationService:
                     detail="The provider environment or runtime configuration changed after the successful connection check.",
                     error_code="PROVIDER_CONNECTION_EVIDENCE_STALE",
                 )
+            if bool(provider.is_active) and str(provider.status).strip().lower() == "active":
+                return {
+                    "success": True,
+                    "data": self._serialize_provider(provider),
+                    "meta": {"source": "admin.providers", "action": "enable", "already_active": True},
+                }
 
         async with self.session.begin_nested():
             updated = provider
@@ -671,10 +726,19 @@ class ProviderAdministrationService:
             if updated is provider and priority is None and not state_updates and not update_fields:
                 raise ValidationException(detail="No provider configuration updates were supplied.", error_code="PROVIDER_UPDATE_REQUIRED")
 
+            if action == "enable":
+                audit_action = "admin.provider.activated"
+                audit_description = "Provider activated explicitly by an authorized administrator."
+            elif action == "disable":
+                audit_action = "admin.provider.deactivated"
+                audit_description = "Provider deactivated explicitly by an authorized administrator."
+            else:
+                audit_action = "admin.provider.configure"
+                audit_description = "Provider configuration updated by administrator."
             await self._create_audit_log(
                 actor_admin_id=actor_admin_id,
-                action="admin.provider.configure",
-                description="Provider configuration updated by administrator.",
+                action=audit_action,
+                description=audit_description,
                 resource_id=str(updated.id),
                 old_value=old_payload,
                 new_value=self._serialize_provider(updated),
@@ -727,6 +791,7 @@ class ProviderAdministrationService:
                 code,
                 [],
             ),
+            "activation_supported": code in self._ACTIVATION_SUPPORTED,
             "connection_test_supported": (
                 code in self._CONNECTION_TESTS
             ),

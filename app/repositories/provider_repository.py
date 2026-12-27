@@ -29,6 +29,13 @@ class ProviderRepository:
         result = await self.session.execute(select(Provider).where(Provider.id == provider_id))
         return result.scalar_one_or_none()
 
+    async def get_provider_by_id_for_update(self, provider_id: UUID) -> Provider | None:
+        """Retrieve a provider with a database row lock for state transitions."""
+        result = await self.session.execute(
+            select(Provider).where(Provider.id == provider_id).with_for_update()
+        )
+        return result.scalar_one_or_none()
+
     async def get_provider_by_name(self, name: str) -> Provider | None:
         """Retrieve a provider by name."""
         result = await self.session.execute(select(Provider).where(Provider.name == name))

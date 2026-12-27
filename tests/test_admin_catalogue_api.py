@@ -57,6 +57,7 @@ from app.services.catalogue_sync_service import CatalogueSyncService
 from app.utils.provider_identifiers import normalize_provider_identifier
 from app.services.auth.session_service import SessionService
 from app.services.auth.token_service import TokenService
+from app.services.provider.health import ProviderHealthService
 from app.routes import admin_routes
 from app.utils.exceptions import AuthorizationException, ProviderException, ValidationException
 
@@ -823,6 +824,164 @@ async def test_legacy_healthy_status_without_successful_connection_timestamp_can
 
 
 @pytest.mark.asyncio
+async def test_manual_activation_and_deactivation_persist_state_and_audit(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="aidapay",
+        name="AidaPay",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+        health_status="healthy",
+        last_successful_check_at=datetime.now(timezone.utc),
+        metadata_payload='{"cosmozpay_connection_fingerprint":"current"}',
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    repository = ProviderRepository(catalogue_admin_session)
+    service = ProviderAdministrationService(
+        provider_repository=repository,
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        provider_health_service=ProviderHealthService(provider_repository=repository),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code, **_kwargs: {
+            "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_connection_evidence_matches_current_configuration",
+        lambda _provider: True,
+    )
+
+    activated = await service.activate_provider(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+    )
+
+    persisted = await repository.get_provider_by_id(provider.id)
+    assert activated["data"]["is_active"] is True
+    assert persisted is not None
+    assert persisted.is_active is True
+    assert persisted.status == "active"
+
+    activation_audit = (
+        await catalogue_admin_session.execute(
+            select(AuditLog).where(AuditLog.action == "admin.provider.activated")
+        )
+    ).scalar_one()
+    assert activation_audit.resource_id == str(provider.id)
+    assert activation_audit.actor_id == str(admin.id)
+
+    repeated = await service.activate_provider(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+    )
+    assert repeated["meta"]["already_active"] is True
+
+    deactivated = await service.deactivate_provider(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+    )
+    persisted = await repository.get_provider_by_id(provider.id)
+    assert deactivated["data"]["is_active"] is False
+    assert persisted is not None
+    assert persisted.is_active is False
+    assert persisted.status == "inactive"
+
+    repeated = await service.deactivate_provider(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+    )
+    assert repeated["meta"]["already_inactive"] is True
+    deactivation_audit = (
+        await catalogue_admin_session.execute(
+            select(AuditLog).where(AuditLog.action == "admin.provider.deactivated")
+        )
+    ).scalar_one()
+    assert deactivation_audit.resource_id == str(provider.id)
+
+
+@pytest.mark.asyncio
+async def test_activation_rejects_missing_provider_and_unauthorized_admin(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    with pytest.raises(ValidationException) as missing:
+        await service.activate_provider(
+            provider_id=str(uuid4()),
+            admin_id=admin.id,
+        )
+    assert missing.value.error_code == "PROVIDER_NOT_FOUND"
+
+    provider = Provider(
+        code="aidapay",
+        name="AidaPay",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+
+    with pytest.raises(AuthorizationException):
+        await service.activate_provider(
+            provider_id=str(provider.id),
+            admin_id=uuid4(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_activation_rejects_unsupported_provider(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="clubconnect",
+        name="ClubKonnect",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+        health_status="healthy",
+        last_successful_check_at=datetime.now(timezone.utc),
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    with pytest.raises(ValidationException) as failure:
+        await service.activate_provider(
+            provider_id=str(provider.id),
+            admin_id=admin.id,
+        )
+    assert failure.value.error_code == "PROVIDER_ADAPTER_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
 async def test_provider_connection_test_records_verified_nonfinancial_check(
     catalogue_admin_session,
     monkeypatch,
@@ -963,6 +1122,42 @@ async def test_provider_configuration_and_state_changes_delegate_via_admin_facad
         admin_id=admin_id,
         action=action,
         config=config,
+    )
+
+
+@pytest.mark.parametrize(
+    ("route_name", "service_method"),
+    [
+        ("activate_provider", "activate_provider"),
+        ("deactivate_provider", "deactivate_provider"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_dedicated_provider_state_routes_delegate_to_admin_service(
+    route_name,
+    service_method,
+):
+    provider_id = uuid4()
+    admin_id = uuid4()
+    provider_service = SimpleNamespace(
+        activate_provider=AsyncMock(return_value={"success": True, "data": {"is_active": True}}),
+        deactivate_provider=AsyncMock(return_value={"success": True, "data": {"is_active": False}}),
+    )
+    request = _admin_request(admin_id)
+    controller = AdminController(_admin_service_facade(provider_service))
+
+    route = getattr(admin_routes, route_name)
+    result = await route(
+        provider_id=provider_id,
+        request=request,
+        controller=controller,
+    )
+
+    assert result["data"]["data"]["is_active"] is (service_method == "activate_provider")
+    getattr(provider_service, service_method).assert_awaited_once_with(
+        provider_id=provider_id,
+        admin_id=admin_id,
+        request_id="provider-check-request",
     )
 
 

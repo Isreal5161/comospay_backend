@@ -1199,6 +1199,26 @@ async def test_provider_connection(
     return await controller.test_provider_connection(provider_id, admin_id=admin_id, request=request)
 
 
+@router.post("/providers/{provider_id}/activate", status_code=status.HTTP_200_OK)
+async def activate_provider(
+    provider_id: UUID,
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.activate_provider(provider_id, admin_id=admin_id, request=request)
+
+
+@router.post("/providers/{provider_id}/deactivate", status_code=status.HTTP_200_OK)
+async def deactivate_provider(
+    provider_id: UUID,
+    request: Request,
+    controller: AdminController = Depends(get_admin_controller),
+) -> dict[str, Any]:
+    admin_id, _ = _provider_cost_admin_identity(request, write=True)
+    return await controller.deactivate_provider(provider_id, admin_id=admin_id, request=request)
+
+
 @router.post("/providers/{provider_id}/configure", status_code=status.HTTP_200_OK)
 async def configure_provider(
     provider_id: str,
