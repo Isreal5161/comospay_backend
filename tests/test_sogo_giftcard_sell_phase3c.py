@@ -220,27 +220,15 @@ class TestSogoProviderSelection:
         assert call_args[1]["service_type"] == "giftcard"
 
     @pytest.mark.asyncio
-    async def test_sogo_provider_integration_builder_invoked(
+    async def test_sogo_provider_integration_builder_requires_production_approval(
         self,
         mock_provider: Provider,
     ) -> None:
-        """Test that provider_integration_builder is invoked for Sogo."""
+        """Sogo integration cannot be constructed without production approval."""
         from app.routes.giftcard_routes import build_provider_integration
 
-        # Patch settings to provide credentials
-        with patch("app.integrations.giftcards.sogo_client.settings") as mock_settings:
-            mock_settings.sogo_api_base_url = "https://sandbox.sogo.africa/v1"
-            mock_settings.sogo_api_key = "sogo_sk_test_abc123"
-            mock_settings.sogo_timeout_seconds = 10.0
-
-            # build_provider_integration should instantiate SogoGiftCardProvider
-            # when given a Sogo provider
-            integration = build_provider_integration(mock_provider)
-
-            # Verify it returns a SogoGiftCardProvider instance
-            from app.integrations.giftcards.sogo import SogoGiftCardProvider
-
-            assert isinstance(integration, SogoGiftCardProvider)
+        with pytest.raises(ValueError, match="administrator attestation"):
+            build_provider_integration(mock_provider)
 
 
 # ============================================================================

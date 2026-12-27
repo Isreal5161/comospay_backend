@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -16,6 +19,8 @@ from app.integrations.giftcards.sogo_client import (
     SogoConfigurationError,
     SogoRequestError,
 )
+from app.config.settings import settings
+from app.routes.giftcard_routes import build_provider_integration
 from app.utils.exceptions import ValidationException
 
 
@@ -151,6 +156,13 @@ class TestSogoClientConfiguration:
         assert client._build_headers()["Authorization"] == "Bearer sogo_sk_test_settings"
         assert "**********" not in client._build_headers()["Authorization"]
 
+    def test_missing_endpoint_does_not_fall_back_to_sandbox(self) -> None:
+        with patch("app.integrations.giftcards.sogo_client.settings") as mock_settings:
+            mock_settings.sogo_api_base_url = None
+            mock_settings.sogo_api_key = SecretStr("sogo_sk_test_settings")
+            with pytest.raises(SogoConfigurationError, match="explicitly configured"):
+                SogoClient()
+
     def test_live_and_sandbox_credentials_match_documented_environments(self) -> None:
         """Documented live and sandbox key prefixes are accepted on matching hosts."""
         sandbox = SogoClient(
@@ -199,6 +211,43 @@ class TestSogoClientConfiguration:
             timeout=5.0,
         )
         assert client.timeout == 5.0
+
+
+def test_giftcard_integration_requires_administrator_partner_approval_attestation(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "sogo_api_base_url", SogoClient.LIVE_BASE_URL)
+    monkeypatch.setattr(settings, "sogo_api_key", SecretStr("sogo_sk_live_test-only"))
+    provider = SimpleNamespace(
+        code="sogo",
+        name="Sogo",
+        environment="production",
+        metadata_payload=None,
+    )
+
+    with pytest.raises(ValueError, match="partner approval"):
+        build_provider_integration(provider)
+
+
+def test_giftcard_integration_accepts_explicit_production_configuration_and_attestation(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "sogo_api_base_url", SogoClient.LIVE_BASE_URL)
+    monkeypatch.setattr(settings, "sogo_api_key", SecretStr("sogo_sk_live_test-only"))
+    provider = SimpleNamespace(
+        code="sogo",
+        name="Sogo",
+        environment="production",
+        metadata_payload=json.dumps(
+            {
+                "sogo_partner_sell_approval_attestation": {
+                    "attested_by": str(uuid4()),
+                    "attested_at": datetime.now(timezone.utc).isoformat(),
+                    "evidence_reference": "approval-record-test",
+                }
+            }
+        ),
+    )
+
+    integration = build_provider_integration(provider)
+
+    assert isinstance(integration, SogoGiftCardProvider)
 
 
 class TestSogoClientGetCatalog:

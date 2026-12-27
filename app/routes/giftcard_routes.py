@@ -38,6 +38,10 @@ from app.services.provider.health import ProviderHealthService
 from app.services.provider.selector import ProviderSelector
 from app.services.provider_service import ProviderService
 from app.services.provider_acquisition_cost_service import ProviderCostSnapshotService
+from app.services.provider_runtime_configuration import (
+    runtime_configuration_status,
+    sogo_partner_approval_attestation_status,
+)
 from app.services.wallet import (
     WalletFundingService,
     WalletManager,
@@ -62,6 +66,21 @@ def build_provider_integration(provider: Provider) -> Any:
     provider_code = (provider.code or provider.name or "").strip().lower()
 
     if provider_code == "sogo":
+        runtime = runtime_configuration_status(
+            "sogo",
+            provider_environment=provider.environment,
+            sogo_partner_approval_attested=bool(
+                sogo_partner_approval_attestation_status(provider.metadata_payload)
+            ),
+        )
+        if (
+            str(provider.environment).strip().lower() != "production"
+            or not runtime["runtime_configuration_ready"]
+            or not runtime["production_endpoint_validated"]
+        ):
+            raise ValueError(
+                "Sogo is blocked until production configuration is valid and an administrator attestation of externally obtained partner approval is recorded."
+            )
         return SogoGiftCardProvider()
 
     # Future providers would be added here:

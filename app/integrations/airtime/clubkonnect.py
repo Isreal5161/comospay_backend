@@ -61,7 +61,8 @@ class ClubConnectProvider(VTUProvider):
 			settings.clubconnect_meter_type if settings.clubconnect_meter_type.strip() else settings.clubkonnect_meter_type
 		)
 		self._api_key = _resolve_secret(api_key if api_key is not None else default_key)
-		self._base_url = _normalize_base_url(base_url if base_url is not None else settings.clubconnect_base_url) or ""
+		default_base_url = settings.clubconnect_base_url or settings.clubkonnect_base_url
+		self._base_url = _normalize_base_url(base_url if base_url is not None else default_base_url) or ""
 		self._user_id = (default_user_id or "").strip() or None
 		self._callback_url = (default_callback_url or "").strip() or None
 		self._default_phone_no = (default_phone_no or "").strip() or None

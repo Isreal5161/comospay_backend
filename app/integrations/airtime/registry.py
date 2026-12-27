@@ -8,9 +8,7 @@ from pydantic import SecretStr
 from app.config.settings import Settings, settings
 from app.integrations.airtime.aidapay import AidaPayProvider
 from app.integrations.airtime.base_provider import VTUProvider
-from app.integrations.airtime.clubkonnect import ClubConnectProvider
 from app.integrations.airtime.vtugate import VTUGateProvider
-from app.integrations.airtime.vtung import VTUNGProvider
 
 
 def _has_secret(value: SecretStr | str | None) -> bool:
@@ -86,20 +84,4 @@ def build_vtu_provider_registry(*, settings_obj: Settings = settings) -> Provide
         api_key=settings_obj.vtugate_api_key,
         factory=lambda: VTUGateProvider(api_key=settings_obj.vtugate_api_key, base_url=settings_obj.vtugate_base_url),
     )
-    registry.register_provider(
-        name="clubconnect",
-        priority=20,
-        api_key=settings_obj.clubconnect_api_key or settings_obj.clubkonnect_api_key,
-        factory=lambda: ClubConnectProvider(
-            api_key=settings_obj.clubconnect_api_key or settings_obj.clubkonnect_api_key,
-            base_url=settings_obj.clubconnect_base_url,
-        ),
-    )
-    registry.register_provider(
-        name="vtung",
-        priority=40,
-        api_key=settings_obj.vtung_api_key,
-        factory=lambda: VTUNGProvider(api_key=settings_obj.vtung_api_key, base_url=settings_obj.vtung_base_url),
-    )
-
     return registry

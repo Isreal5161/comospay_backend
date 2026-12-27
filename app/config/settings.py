@@ -106,6 +106,7 @@ class Settings(BaseSettings):
     vtung_base_url: str | None = Field(default=None, alias="VTUNG_BASE_URL")
     clubkonnect_api_key: SecretStr | None = Field(default=None, alias="CLUBKONNECT_API_KEY")
     clubconnect_api_key: SecretStr | None = Field(default=None, alias="CLUBCONNECT_API_KEY")
+    clubkonnect_base_url: str | None = Field(default=None, alias="CLUBKONNECT_BASE_URL")
     clubconnect_base_url: str | None = Field(default=None, alias="CLUBCONNECT_BASE_URL")
     clubkonnect_user_id: str | None = Field(default=None, alias="CLUBKONNECT_USER_ID")
     clubconnect_user_id: str | None = Field(default=None, alias="CLUBCONNECT_USER_ID")

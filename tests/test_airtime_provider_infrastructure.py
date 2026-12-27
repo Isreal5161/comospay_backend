@@ -9,7 +9,7 @@ from app.integrations.airtime.exceptions import (
     ProviderUnavailableError,
 )
 from app.integrations.airtime.manager import ProviderManager
-from app.integrations.airtime.registry import ProviderRegistry
+from app.integrations.airtime.registry import ProviderRegistry, build_vtu_provider_registry
 
 
 class _StubProvider:
@@ -69,6 +69,43 @@ def test_settings_supports_provider_base_urls_and_keys() -> None:
     assert loaded.vtung_base_url == "https://api.vtung.example"
     assert loaded.clubconnect_api_key is not None
     assert loaded.clubconnect_base_url == "https://api.clubconnect.example"
+    legacy_named = Settings(
+        _env_file=None,
+        clubkonnect_base_url="https://legacy.example",
+    )
+    assert legacy_named.clubkonnect_base_url == "https://legacy.example"
+
+
+def test_settings_accepts_canonical_and_legacy_clubkonnect_url_names(monkeypatch) -> None:
+    monkeypatch.delenv("CLUBCONNECT_BASE_URL", raising=False)
+    monkeypatch.delenv("CLUBKONNECT_BASE_URL", raising=False)
+    monkeypatch.setenv("CLUBCONNECT_BASE_URL", "https://canonical.example")
+    canonical = Settings(_env_file=None)
+    assert canonical.clubconnect_base_url == "https://canonical.example"
+
+    monkeypatch.delenv("CLUBCONNECT_BASE_URL", raising=False)
+    monkeypatch.setenv("CLUBKONNECT_BASE_URL", "https://legacy.example")
+    legacy = Settings(_env_file=None)
+    assert (legacy.clubconnect_base_url or legacy.clubkonnect_base_url) == "https://legacy.example"
+
+
+def test_default_registry_does_not_enable_incomplete_provider_adapters() -> None:
+    settings = Settings(
+        _env_file=None,
+        aidapay_api_key="aidapay-token",
+        aidapay_account_pin="1234",
+        aidapay_base_url="https://aidapay.ng/api/v1",
+        vtugate_api_key="vtugate-token",
+        vtugate_base_url="https://api.vtugate.com",
+        clubconnect_api_key="clubconnect-token",
+        clubconnect_base_url="https://www.clubkonnect.com",
+        vtung_api_key="vtung-token",
+        vtung_base_url="https://api.vtung.example",
+    )
+
+    enabled = build_vtu_provider_registry(settings_obj=settings).get_enabled_providers()
+
+    assert [provider.name for provider in enabled] == ["aidapay", "vtugate"]
 
 
 def test_registry_ignores_disabled_provider_without_instantiating() -> None:

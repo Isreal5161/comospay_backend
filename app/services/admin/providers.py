@@ -31,6 +31,7 @@ from app.services.provider_runtime_configuration import (
     production_configuration_fingerprint,
     runtime_configuration_status,
     service_integration_statuses,
+    sogo_partner_approval_attestation_status,
 )
 from app.schemas.provider_schema import ProviderCreate
 from app.utils.provider_identifiers import normalize_provider_identifier
@@ -137,7 +138,11 @@ class ProviderAdministrationService:
                     error_code="PROVIDER_IDENTITY_AMBIGUOUS",
                 )
             provider = matches[0] if matches else None
-            runtime = runtime_configuration_status(code)
+            runtime = self._provider_runtime_status(code, provider)
+            runtime["production_readiness_ready"] = (
+                bool(runtime["production_readiness_ready"])
+                and self._connection_evidence_is_current(provider)
+            )
             if code == "clubconnect":
                 runtime["configuration_notes"].append(
                     "Provider activation is blocked until its catalogue and connection response contracts are verified."
@@ -155,6 +160,7 @@ class ProviderAdministrationService:
                     "catalogue_categories": self._CATALOGUE_CATEGORIES[code],
                     "connection_test_supported": code in self._CONNECTION_TESTS,
                     "health_status": provider.health_status if provider else None,
+                    "connection_evidence_current": self._connection_evidence_is_current(provider),
                     "last_checked_at": provider.last_checked_at.isoformat() if provider and provider.last_checked_at else None,
                     "last_successful_check_at": (
                         provider.last_successful_check_at.isoformat()
@@ -177,11 +183,20 @@ class ProviderAdministrationService:
                         else None
                     ),
                     "catalogue_retrieval_ready": (
-                        code in {"aidapay", "vtugate", "sogo"}
+                        bool(self._CATALOGUE_CATEGORIES[code])
                         and provider is not None
                         and provider.environment == "production"
                         and bool(runtime["runtime_configuration_ready"])
                         and bool(runtime.get("production_endpoint_validated", True))
+                    ),
+                    "catalogue_sync_eligible": (
+                        bool(self._CATALOGUE_CATEGORIES[code])
+                        and provider is not None
+                        and bool(provider.is_active)
+                        and str(provider.status).strip().lower() == "active"
+                        and str(provider.environment).strip().lower() == "production"
+                        and bool(runtime["runtime_configuration_ready"])
+                        and bool(runtime.get("production_endpoint_validated", False))
                     ),
                     **runtime,
                 }
@@ -313,7 +328,7 @@ class ProviderAdministrationService:
                     detail="A provider must be explicitly configured for production before a live connection test.",
                     error_code="PROVIDER_PRODUCTION_ENVIRONMENT_REQUIRED",
                 )
-            runtime = runtime_configuration_status(code)
+            runtime = self._provider_runtime_status(code, provider)
             if not runtime["runtime_configuration_ready"] or not runtime.get("production_endpoint_validated", True):
                 missing = ", ".join(runtime["missing_configuration"])
                 raise ValidationException(
@@ -517,6 +532,41 @@ class ProviderAdministrationService:
         action = str(payload.get("action") or "update").strip().lower()
         raw_config = payload.get("config")
         config = dict(raw_config) if isinstance(raw_config, dict) else {}
+        if action == "attest_sogo_partner_approval":
+            reference = config.get("evidence_reference")
+            if set(config) != {"evidence_reference"} or not isinstance(reference, str):
+                raise ValidationException(
+                    detail="An external Sogo partner approval evidence reference is required.",
+                    error_code="SOGO_APPROVAL_EVIDENCE_REFERENCE_REQUIRED",
+                )
+            reference = reference.strip()
+            if not reference or len(reference) > 255:
+                raise ValidationException(
+                    detail="The Sogo approval evidence reference must contain 1 to 255 characters.",
+                    error_code="SOGO_APPROVAL_EVIDENCE_REFERENCE_INVALID",
+                )
+            actor_admin_id = await self._require_authorized_admin(payload)
+            try:
+                provider_uuid = UUID(str(provider_id))
+            except (ValueError, TypeError) as exc:
+                raise ValidationException(
+                    detail="Provider identifier is invalid.",
+                    error_code="INVALID_PROVIDER_ID",
+                ) from exc
+            provider = await self.provider_repository.get_provider_by_id(provider_uuid)
+            if provider is None:
+                raise ValidationException(detail="Provider not found.", error_code="PROVIDER_NOT_FOUND")
+            if normalize_provider_identifier(provider.code or provider.name) != "sogo":
+                raise ValidationException(
+                    detail="An approval attestation can only be recorded for Sogo.",
+                    error_code="SOGO_APPROVAL_PROVIDER_INVALID",
+                )
+            return await self._record_sogo_partner_approval_attestation(
+                provider=provider,
+                admin_id=actor_admin_id,
+                evidence_reference=reference,
+            )
+
         environment = config.get("environment")
         if environment is not None:
             normalized_environment = str(environment).strip().lower()
@@ -581,7 +631,7 @@ class ProviderAdministrationService:
                     detail="A provider must be configured for production before activation.",
                     error_code="PROVIDER_PRODUCTION_ENVIRONMENT_REQUIRED",
                 )
-            runtime = runtime_configuration_status(provider.code)
+            runtime = self._provider_runtime_status(code, provider)
             if not runtime["runtime_configuration_ready"] or not runtime.get("production_endpoint_validated", True):
                 missing = ", ".join(runtime["missing_configuration"])
                 raise ValidationException(
@@ -652,7 +702,13 @@ class ProviderAdministrationService:
         return admin_id
 
     def _serialize_provider(self, provider: Any) -> dict[str, Any]:
-        runtime = runtime_configuration_status(provider.code)
+        code = normalize_provider_identifier(provider.code or provider.name)
+        runtime = self._provider_runtime_status(code, provider)
+        connection_evidence_current = self._connection_evidence_is_current(provider)
+        runtime["production_readiness_ready"] = (
+            bool(runtime["production_readiness_ready"])
+            and connection_evidence_current
+        )
         return {
             "id": str(provider.id),
             "code": provider.code,
@@ -665,13 +721,14 @@ class ProviderAdministrationService:
             "priority": provider.priority,
             "api_version": provider.api_version,
             "health_status": provider.health_status,
+            "connection_evidence_current": connection_evidence_current,
             "supported_categories": self._supported_categories(provider.code),
             "catalogue_categories": self._CATALOGUE_CATEGORIES.get(
-                normalize_provider_identifier(provider.code),
+                code,
                 [],
             ),
             "connection_test_supported": (
-                normalize_provider_identifier(provider.code) in self._CONNECTION_TESTS
+                code in self._CONNECTION_TESTS
             ),
             "last_checked_at": provider.last_checked_at.isoformat() if provider.last_checked_at else None,
             "last_successful_check_at": (
@@ -685,10 +742,18 @@ class ProviderAdministrationService:
                 else None
             ),
             "catalogue_retrieval_ready": (
-                normalize_provider_identifier(provider.code) in {"aidapay", "vtugate", "sogo"}
+                bool(self._CATALOGUE_CATEGORIES.get(code))
                 and provider.environment == "production"
                 and bool(runtime["runtime_configuration_ready"])
                 and bool(runtime.get("production_endpoint_validated", True))
+            ),
+            "catalogue_sync_eligible": (
+                bool(self._CATALOGUE_CATEGORIES.get(code))
+                and bool(provider.is_active)
+                and str(provider.status).strip().lower() == "active"
+                and str(provider.environment).strip().lower() == "production"
+                and bool(runtime["runtime_configuration_ready"])
+                and bool(runtime.get("production_endpoint_validated", False))
             ),
             **runtime,
             "updated_at": provider.updated_at.isoformat() if provider.updated_at else None,
@@ -703,10 +768,92 @@ class ProviderAdministrationService:
             "aidapay": ["airtime", "data", "electricity", "tv"],
             "vtugate": ["airtime", "data", "electricity", "tv", "education"],
             "sogo": ["gift_cards"],
-            "clubconnect": ["airtime", "data", "electricity", "tv", "education"],
+            "clubconnect": [],
             "vtung": [],
             "flutterwave": ["payment"],
         }.get(normalized, [])
+
+    def _provider_runtime_status(self, code: str, provider: Any | None) -> dict[str, Any]:
+        approval = sogo_partner_approval_attestation_status(
+            getattr(provider, "metadata_payload", None)
+        )
+        runtime = runtime_configuration_status(
+            code,
+            provider_environment=getattr(provider, "environment", None),
+            sogo_partner_approval_attested=bool(approval),
+        )
+        runtime.setdefault("production_readiness_ready", False)
+        runtime.setdefault("production_endpoint_validated", False)
+        runtime["sogo_partner_approval_attested"] = bool(approval)
+        runtime["sogo_partner_approval_attested_at"] = approval.get("attested_at")
+        return runtime
+
+    def _connection_evidence_is_current(self, provider: Any | None) -> bool:
+        return bool(
+            provider is not None
+            and provider.health_status == "healthy"
+            and provider.last_successful_check_at is not None
+            and self._connection_evidence_matches_current_configuration(provider)
+        )
+
+    async def _record_sogo_partner_approval_attestation(
+        self,
+        *,
+        provider: Any,
+        admin_id: UUID,
+        evidence_reference: str,
+    ) -> dict[str, Any]:
+        if self.audit_repository is None:
+            raise ValidationException(
+                detail="Provider approval cannot be recorded without audit history.",
+                error_code="PROVIDER_AUDIT_UNAVAILABLE",
+            )
+        metadata: dict[str, Any] = {}
+        if isinstance(provider.metadata_payload, str) and provider.metadata_payload.strip():
+            try:
+                decoded = json.loads(provider.metadata_payload)
+            except json.JSONDecodeError as exc:
+                raise ValidationException(
+                    detail="Provider metadata is invalid; approval was not recorded.",
+                    error_code="PROVIDER_METADATA_INVALID",
+                ) from exc
+            if not isinstance(decoded, dict):
+                raise ValidationException(
+                    detail="Provider metadata is invalid; approval was not recorded.",
+                    error_code="PROVIDER_METADATA_INVALID",
+                )
+            metadata = decoded
+
+        previous = sogo_partner_approval_attestation_status(provider.metadata_payload)
+        attested_at = datetime.now(timezone.utc)
+        approval_attestation = {
+            "attested_by": str(admin_id),
+            "attested_at": attested_at.isoformat(),
+            "evidence_reference": evidence_reference,
+        }
+        metadata.pop("sogo_partner_sell_approval", None)
+        metadata["sogo_partner_sell_approval_attestation"] = approval_attestation
+        async with self.session.begin_nested():
+            await self.provider_repository.update_provider(
+                provider,
+                metadata_payload=json.dumps(metadata, sort_keys=True),
+            )
+            await self._create_audit_log(
+                actor_admin_id=admin_id,
+                action="admin.provider.sogo_partner_approval_attested",
+                description=(
+                    "An administrator attested that externally obtained evidence confirms "
+                    "Sogo sell-partner approval; CosMozPay did not independently verify the reference."
+                ),
+                resource_id=str(provider.id),
+                old_value=previous,
+                new_value=approval_attestation,
+            )
+        return {
+            "success": True,
+            "data": self._serialize_provider(provider),
+            "meta": {"source": "admin.providers", "action": "attest_sogo_partner_approval"},
+        }
 
     def _extract_provider_updates(self, config: dict[str, Any]) -> dict[str, Any]:
         allowed_fields = {

@@ -27,6 +27,7 @@ from app.utils.provider_identifiers import normalize_provider_identifier, provid
 from app.services.provider_runtime_configuration import (
     catalogue_capability_status,
     runtime_configuration_status,
+    sogo_partner_approval_attestation_status,
 )
 
 
@@ -252,7 +253,13 @@ class CatalogueSyncService:
                 (self._uses_default_provider_manager and provider_key != "sogo")
                 or (self._uses_default_sogo_provider and provider_key == "sogo")
             ):
-                runtime = runtime_configuration_status(provider_key)
+                runtime = runtime_configuration_status(
+                    provider_key,
+                    provider_environment=provider.environment,
+                    sogo_partner_approval_attested=bool(
+                        sogo_partner_approval_attestation_status(provider.metadata_payload)
+                    ),
+                )
                 if not runtime["runtime_configuration_ready"]:
                     run.status = "failed"
                     run.failure_code = "runtime_configuration_missing"
@@ -275,7 +282,7 @@ class CatalogueSyncService:
         except (CatalogueSyncError, NoProviderAvailableError, SogoProviderUnavailableError) as exc:
             code = (
                 "provider_api_failure"
-                if self._default_provider_configuration_ready(provider_key)
+                if self._default_provider_configuration_ready(provider_key, provider=provider)
                 else "runtime_configuration_missing"
             )
             return await self._finish_failed(
@@ -1178,13 +1185,19 @@ class CatalogueSyncService:
             run.error_summary = error_summary
             return await self.repository.save(run)
 
-    def _default_provider_configuration_ready(self, provider_key: str) -> bool:
+    def _default_provider_configuration_ready(self, provider_key: str, *, provider: Any) -> bool:
         if provider_key == "sogo":
             if not self._uses_default_sogo_provider:
                 return True
         elif not self._uses_default_provider_manager:
             return True
-        return runtime_configuration_status(provider_key)["runtime_configuration_ready"]
+        return runtime_configuration_status(
+            provider_key,
+            provider_environment=provider.environment,
+            sogo_partner_approval_attested=bool(
+                sogo_partner_approval_attestation_status(provider.metadata_payload)
+            ),
+        )["runtime_configuration_ready"]
 
     @staticmethod
     def _safe_error(operation: str, error: Exception) -> str:

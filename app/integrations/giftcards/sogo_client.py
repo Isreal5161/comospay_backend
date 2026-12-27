@@ -318,7 +318,9 @@ class SogoClient:
             if configured:
                 resolved = str(configured).rstrip("/")
             else:
-                resolved = self.SANDBOX_BASE_URL
+                raise SogoConfigurationError(
+                    "Sogo API base URL must be explicitly configured for the intended environment."
+                )
 
         if resolved not in {self.LIVE_BASE_URL, self.SANDBOX_BASE_URL}:
             raise SogoConfigurationError("Sogo API base URL must be the documented live or sandbox URL.")

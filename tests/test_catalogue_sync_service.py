@@ -308,7 +308,7 @@ async def test_runtime_configuration_missing_blocks_default_adapter_without_prov
     await add_provider(session, "aidapay", "AidaPay")
     monkeypatch.setattr(
         "app.services.catalogue_sync_service.runtime_configuration_status",
-        lambda _provider: {
+        lambda _provider, **_kwargs: {
             "runtime_configuration_ready": False,
             "missing_configuration": ["AIDAPAY_API_KEY", "AIDAPAY_BASE_URL"],
             "configuration_notes": [],

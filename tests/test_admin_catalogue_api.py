@@ -455,13 +455,7 @@ async def test_provider_setup_distinguishes_service_catalogue_and_connection_cap
     setup = await service.list_provider_setup()
     by_code = {item["code"]: item for item in setup["items"]}
 
-    assert by_code["clubconnect"]["supported_categories"] == [
-        "airtime",
-        "data",
-        "electricity",
-        "tv",
-        "education",
-    ]
+    assert by_code["clubconnect"]["supported_categories"] == []
     assert by_code["clubconnect"]["catalogue_categories"] == []
     assert by_code["clubconnect"]["connection_test_supported"] is False
     assert by_code["vtugate"]["supported_categories"] == [
@@ -508,8 +502,10 @@ async def test_smtp_connection_check_records_non_delivering_health_result(
     )
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
             "missing_configuration": [],
             "configuration_notes": [],
         },
@@ -525,6 +521,220 @@ async def test_smtp_connection_check_records_non_delivering_health_result(
     assert persisted is not None
     assert persisted.health_status == "healthy"
     assert persisted.last_successful_check_at is not None
+
+
+@pytest.mark.parametrize("provider_code", ["aidapay", "vtugate"])
+def test_provider_runtime_readiness_uses_database_environment(
+    provider_code,
+    monkeypatch,
+):
+    service = ProviderAdministrationService()
+    received = {}
+
+    def runtime_status(code, **kwargs):
+        received.update(kwargs)
+        return {
+            "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": kwargs["provider_environment"] == "production",
+            "missing_configuration": [],
+            "configuration_notes": [],
+        }
+
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        runtime_status,
+    )
+    provider = SimpleNamespace(environment="sandbox", metadata_payload=None)
+
+    status = service._provider_runtime_status(provider_code, provider)
+
+    assert received["provider_environment"] == "sandbox"
+    assert status["production_readiness_ready"] is False
+
+
+@pytest.mark.asyncio
+async def test_sogo_connection_test_never_creates_approval_attestation_or_activates_provider(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="sogo",
+        name="Sogo",
+        category="Gift Cards",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code, **_kwargs: {
+            "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    adapter = SimpleNamespace(
+        health_check=AsyncMock(return_value={"status": "healthy"})
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.SogoGiftCardProvider",
+        lambda: adapter,
+    )
+
+    result = await service.test_provider_connection(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+    )
+
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert result["status"] == "verified"
+    adapter.health_check.assert_awaited_once()
+    assert persisted is not None
+    metadata = json.loads(persisted.metadata_payload)
+    assert "sogo_partner_sell_approval_attestation" not in metadata
+    assert persisted.is_active is False
+    assert persisted.status == "inactive"
+
+
+@pytest.mark.asyncio
+async def test_sogo_partner_approval_attestation_is_audited_and_preserves_provider_metadata(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="sogo",
+        name="Sogo",
+        category="Gift Cards",
+        status="inactive",
+        is_active=False,
+        environment="production",
+        metadata_payload='{"existing_setting":"preserved"}',
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    result = await service.configure_provider(
+        provider_id=str(provider.id),
+        admin_id=admin.id,
+        action="attest_sogo_partner_approval",
+        config={"evidence_reference": "partner-approval-2026-01"},
+    )
+
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    metadata = json.loads(persisted.metadata_payload)
+    assert metadata["existing_setting"] == "preserved"
+    attestation = metadata["sogo_partner_sell_approval_attestation"]
+    assert attestation["attested_by"] == str(admin.id)
+    assert attestation["attested_at"]
+    assert attestation["evidence_reference"] == "partner-approval-2026-01"
+    assert result["data"]["sogo_partner_approval_attested"] is True
+    audit = (
+        await catalogue_admin_session.execute(
+            select(AuditLog).where(
+                AuditLog.action == "admin.provider.sogo_partner_approval_attested"
+            )
+        )
+    ).scalar_one()
+    assert audit.resource_id == str(provider.id)
+    assert "administrator attested" in audit.description.lower()
+
+
+@pytest.mark.asyncio
+async def test_sogo_partner_approval_attestation_requires_authorized_admin(
+    catalogue_admin_session,
+):
+    await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="sogo",
+        name="Sogo",
+        category="Gift Cards",
+        status="inactive",
+        is_active=False,
+        environment="production",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    service = ProviderAdministrationService(
+        provider_repository=ProviderRepository(catalogue_admin_session),
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+
+    with pytest.raises(AuthorizationException):
+        await service.configure_provider(
+            provider_id=str(provider.id),
+            admin_id=uuid4(),
+            action="attest_sogo_partner_approval",
+            config={"evidence_reference": "external-reference"},
+        )
+
+    persisted = await ProviderRepository(catalogue_admin_session).get_provider_by_id(provider.id)
+    assert persisted is not None
+    assert persisted.metadata_payload is None
+
+
+@pytest.mark.asyncio
+async def test_sogo_partner_approval_attestation_rejects_malformed_metadata_and_missing_audit(
+    catalogue_admin_session,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="sogo",
+        name="Sogo",
+        category="Gift Cards",
+        status="inactive",
+        is_active=False,
+        environment="production",
+        metadata_payload="not-json",
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    repository = ProviderRepository(catalogue_admin_session)
+    audited_service = ProviderAdministrationService(
+        provider_repository=repository,
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    payload = {
+        "admin_id": admin.id,
+        "action": "attest_sogo_partner_approval",
+        "config": {"evidence_reference": "external-reference"},
+    }
+
+    with pytest.raises(ValidationException) as malformed:
+        await audited_service.configure_provider(provider_id=str(provider.id), **payload)
+    assert malformed.value.error_code == "PROVIDER_METADATA_INVALID"
+
+    provider.metadata_payload = None
+    unaudited_service = ProviderAdministrationService(
+        provider_repository=repository,
+        admin_repository=AdminRepository(catalogue_admin_session),
+        session=catalogue_admin_session,
+    )
+    with pytest.raises(ValidationException) as missing_audit:
+        await unaudited_service.configure_provider(provider_id=str(provider.id), **payload)
+    assert missing_audit.value.error_code == "PROVIDER_AUDIT_UNAVAILABLE"
 
 
 @pytest.mark.asyncio
@@ -593,8 +803,10 @@ async def test_legacy_healthy_status_without_successful_connection_timestamp_can
     )
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
             "missing_configuration": [],
             "configuration_notes": [],
         },
@@ -634,8 +846,10 @@ async def test_provider_connection_test_records_verified_nonfinancial_check(
     )
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
             "missing_configuration": [],
             "configuration_notes": [],
         },
@@ -851,7 +1065,7 @@ async def test_admin_controller_facade_reaches_mocked_provider_connection_adapte
     )
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
             "production_endpoint_validated": True,
             "missing_configuration": [],
@@ -908,7 +1122,7 @@ async def test_admin_controller_facade_returns_controlled_provider_test_errors(
         provider_id = provider.id
         monkeypatch.setattr(
             "app.services.admin.providers.runtime_configuration_status",
-            lambda _code: {
+            lambda _code, **_kwargs: {
                 "runtime_configuration_ready": False,
                 "production_endpoint_validated": False,
                 "missing_configuration": ["AIDAPAY_BASE_URL"],
@@ -1010,7 +1224,7 @@ async def test_admin_controller_facade_surfaces_provider_adapter_failure_without
     await catalogue_admin_session.rollback()
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
             "production_endpoint_validated": True,
             "missing_configuration": [],
@@ -1100,8 +1314,10 @@ async def test_failed_provider_connection_test_is_reported_and_recorded(
     )
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
             "missing_configuration": [],
             "configuration_notes": [],
         },
@@ -1149,8 +1365,10 @@ async def test_flutterwave_connection_check_uses_read_only_bank_list_and_hides_r
     )
     monkeypatch.setattr(
         "app.services.admin.providers.runtime_configuration_status",
-        lambda _code: {
+        lambda _code, **_kwargs: {
             "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
             "missing_configuration": [],
             "configuration_notes": [],
         },
