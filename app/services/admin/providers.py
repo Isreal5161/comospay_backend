@@ -744,9 +744,26 @@ class ProviderAdministrationService:
                 new_value=self._serialize_provider(updated),
             )
 
+        response_provider = updated
+        if action in {"enable", "disable"}:
+            await self.session.commit()
+            await self.session.refresh(response_provider)
+            persisted_active = bool(response_provider.is_active)
+            persisted_status = str(response_provider.status).strip().lower()
+            if action == "enable" and (not persisted_active or persisted_status != "active"):
+                raise ValidationException(
+                    detail="Provider activation could not be confirmed after saving.",
+                    error_code="PROVIDER_STATE_NOT_CONFIRMED",
+                )
+            if action == "disable" and (persisted_active or persisted_status != "inactive"):
+                raise ValidationException(
+                    detail="Provider deactivation could not be confirmed after saving.",
+                    error_code="PROVIDER_STATE_NOT_CONFIRMED",
+                )
+
         return {
             "success": True,
-            "data": self._serialize_provider(updated),
+            "data": self._serialize_provider(response_provider),
             "meta": {"source": "admin.providers", "action": action},
         }
 

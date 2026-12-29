@@ -871,11 +871,66 @@ async def test_manual_activation_and_deactivation_persist_state_and_audit(
         admin_id=admin.id,
     )
 
-    persisted = await repository.get_provider_by_id(provider.id)
     assert activated["data"]["is_active"] is True
-    assert persisted is not None
-    assert persisted.is_active is True
-    assert persisted.status == "active"
+    assert activated["data"]["status"] == "active"
+
+    verification_factory = async_sessionmaker(
+        bind=catalogue_admin_session.bind,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+    async with verification_factory() as verification_session:
+        verification_repository = ProviderRepository(verification_session)
+        persisted = await verification_repository.get_provider_by_id(provider.id)
+        assert persisted is not None
+        assert persisted.is_active is True
+        assert persisted.status == "active"
+
+        setup_service = ProviderAdministrationService(
+            provider_repository=verification_repository,
+            session=verification_session,
+        )
+        setup = await setup_service.list_provider_setup()
+        listed = next(item for item in setup["items"] if item["code"] == "aidapay")
+        assert listed["id"] == str(provider.id)
+        assert listed["is_active"] is True
+        assert listed["status"] == "active"
+
+        catalogue_repository = CatalogueRepository(verification_session)
+        resolved = await catalogue_repository.get_provider_by_code_or_name({"aidapay"})
+        assert resolved is not None
+        assert resolved.id == persisted.id
+        await verification_session.commit()
+
+        sync_service = CatalogueSyncService(
+            verification_session,
+            repository=catalogue_repository,
+        )
+        monkeypatch.setattr(
+            "app.services.catalogue_sync_service.runtime_configuration_status",
+            lambda *_args, **_kwargs: {
+                "runtime_configuration_ready": True,
+                "missing_configuration": [],
+            },
+        )
+        monkeypatch.setattr(
+            sync_service,
+            "_discover",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    candidates=[],
+                    errors=[],
+                    network_scope=None,
+                    reconcile_scope=True,
+                )
+            ),
+        )
+        sync_run = await sync_service.sync_provider_catalogue(
+            "aidapay",
+            family_code="airtime",
+        )
+        assert sync_run.provider_id == provider.id
+        assert sync_run.status == "failed"
 
     activation_audit = (
         await catalogue_admin_session.execute(
@@ -912,6 +967,62 @@ async def test_manual_activation_and_deactivation_persist_state_and_audit(
         )
     ).scalar_one()
     assert deactivation_audit.resource_id == str(provider.id)
+    assert deactivation_audit.actor_id == str(admin.id)
+
+
+@pytest.mark.asyncio
+async def test_activation_does_not_return_success_when_commit_fails(
+    catalogue_admin_session,
+    monkeypatch,
+):
+    admin = await _seed_admin(catalogue_admin_session)
+    provider = Provider(
+        code="aidapay",
+        name="AidaPay",
+        category="VTU",
+        status="inactive",
+        is_active=False,
+        environment="production",
+        health_status="healthy",
+        last_successful_check_at=datetime.now(timezone.utc),
+        metadata_payload='{"cosmozpay_connection_fingerprint":"current"}',
+    )
+    catalogue_admin_session.add(provider)
+    await catalogue_admin_session.commit()
+    repository = ProviderRepository(catalogue_admin_session)
+    service = ProviderAdministrationService(
+        provider_repository=repository,
+        admin_repository=AdminRepository(catalogue_admin_session),
+        audit_repository=AuditLogRepository(catalogue_admin_session),
+        provider_health_service=ProviderHealthService(provider_repository=repository),
+        session=catalogue_admin_session,
+    )
+    monkeypatch.setattr(
+        "app.services.admin.providers.runtime_configuration_status",
+        lambda _code, **_kwargs: {
+            "runtime_configuration_ready": True,
+            "production_endpoint_validated": True,
+            "production_readiness_ready": True,
+            "missing_configuration": [],
+            "configuration_notes": [],
+        },
+    )
+    monkeypatch.setattr(
+        service,
+        "_connection_evidence_matches_current_configuration",
+        lambda _provider: True,
+    )
+    monkeypatch.setattr(
+        catalogue_admin_session,
+        "commit",
+        AsyncMock(side_effect=RuntimeError("simulated commit failure")),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        await service.activate_provider(
+            provider_id=str(provider.id),
+            admin_id=admin.id,
+        )
 
 
 @pytest.mark.asyncio
