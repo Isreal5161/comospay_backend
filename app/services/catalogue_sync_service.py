@@ -747,14 +747,82 @@ class CatalogueSyncService:
         *,
         allow_amount: bool,
     ) -> tuple[str | None, dict[str, Any], str | None]:
-        keys = ("price", "price_amount", "provider_price")
+        keys = (
+            "price",
+            "price_amount",
+            "provider_price",
+            "catalogue_price",
+            "selling_price",
+            "retail_price",
+            "package_price",
+            "plan_price",
+            "plan_amount",
+            "bundle_price",
+            "cost",
+            "cost_price",
+        )
         if allow_amount:
-            keys = (*keys, "amount")
+            keys = (*keys, "amount", "provider_amount")
+
         raw_price = next((record[key] for key in keys if record.get(key) is not None), None)
+        if raw_price is None:
+            for container_key in ("price", "pricing", "package", "plan", "details"):
+                container = record.get(container_key)
+                if not isinstance(container, dict):
+                    continue
+                raw_price = next(
+                    (
+                        container[key]
+                        for key in (
+                            "amount",
+                            "value",
+                            "price",
+                            "price_amount",
+                            "provider_price",
+                            "catalogue_price",
+                            "selling_price",
+                            "retail_price",
+                            "package_price",
+                            "plan_price",
+                            "plan_amount",
+                            "bundle_price",
+                            "cost",
+                            "cost_price",
+                        )
+                        if container.get(key) is not None
+                    ),
+                    None,
+                )
+                if raw_price is not None:
+                    break
+
         raw_currency = next(
-            (record[key] for key in ("currency", "currency_code") if record.get(key) is not None),
+            (
+                record[key]
+                for key in (
+                    "currency",
+                    "currency_code",
+                    "currency_symbol",
+                )
+                if record.get(key) is not None
+            ),
             None,
         )
+        if raw_currency is None:
+            for container_key in ("price", "pricing", "package", "plan", "details"):
+                container = record.get(container_key)
+                if not isinstance(container, dict):
+                    continue
+                raw_currency = next(
+                    (
+                        container[key]
+                        for key in ("currency", "currency_code", "currency_symbol")
+                        if container.get(key) is not None
+                    ),
+                    None,
+                )
+                if raw_currency is not None:
+                    break
         currency: str | None = None
         issue: str | None = None
         if raw_currency is not None:
@@ -769,6 +837,7 @@ class CatalogueSyncService:
         value = self._json_safe_scalar(raw_price)
         metadata: dict[str, Any] = {
             "provider_reported_catalogue_price": value,
+            "provider_reported_catalogue_price_original": value,
             "price_classification": "provider_reported_catalogue_value_not_acquisition_cost",
         }
         if currency is not None:
@@ -903,7 +972,20 @@ class CatalogueSyncService:
                 raise CatalogueSyncError("provider reported a failed catalogue response")
             payload = response.get("data", response)
             if isinstance(payload, dict):
-                for key in ("providers", "services", "plans", "packages", "bouquets", "products", "items", "results", "data"):
+                for key in (
+                    "providers",
+                    "services",
+                    "plans",
+                    "data_plans",
+                    "dataplans",
+                    "bundles",
+                    "packages",
+                    "bouquets",
+                    "products",
+                    "items",
+                    "results",
+                    "data",
+                ):
                     if isinstance(payload.get(key), list):
                         payload = payload[key]
                         break

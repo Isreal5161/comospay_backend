@@ -1021,6 +1021,92 @@ async def test_aidapay_airtime_and_electricity_catalogues_are_normalized(session
 
 
 @pytest.mark.asyncio
+async def test_aidapay_package_price_survives_discovery_storage(session) -> None:
+    await add_provider(session, "aidapay", "AidaPay")
+    manager = FakeProviderManager(
+        {
+            "fetch_data_networks": {
+                "success": True,
+                "data": [{"provider_name": "Glo", "provider_code": "glo-data"}],
+            },
+            "fetch_data_plans": {
+                "success": True,
+                "data": [
+                    {
+                        "package_name": "Glo 475GB",
+                        "package_api_code": "glo-475gb",
+                        "package_price": "12000",
+                        "currency": "NGN",
+                    }
+                ],
+            },
+        }
+    )
+
+    run = await CatalogueSyncService(session, provider_manager=manager).sync_provider_catalogue(
+        "aidapay",
+        family_code="data",
+    )
+
+    discovery = (
+        await session.execute(
+            select(ProviderProductDiscovery).where(
+                ProviderProductDiscovery.provider_package_identifier.contains("glo-475gb")
+            )
+        )
+    ).scalar_one()
+    metadata = json.loads(discovery.source_metadata)
+
+    assert run.status == "succeeded", run.error_summary
+    assert metadata["provider_reported_catalogue_price"] == "12000"
+    assert metadata["provider_reported_catalogue_price_original"] == "12000"
+    assert metadata["provider_reported_currency"] == "NGN"
+    assert metadata["price_classification"] == "provider_reported_catalogue_value_not_acquisition_cost"
+
+
+@pytest.mark.asyncio
+async def test_vtugate_nested_data_plan_price_and_alt_amount_fields_are_normalized(session) -> None:
+    await add_provider(session, "vtugate", "VTUGate")
+
+    def services(service_type: str) -> dict[str, Any]:
+        return {
+            "status": True,
+            "data": [{"service_id": 201, "network_name": "Glo"}],
+        }
+
+    manager = FakeProviderManager(
+        {
+            "fetch_services": services,
+            "fetch_data_plans": {
+                "status": True,
+                "data": {
+                    "dataplans": [
+                        {
+                            "plan_code": "glo-475gb",
+                            "plan_name": "Glo 475GB",
+                            "plan_amount": "9500",
+                            "currency_code": "NGN",
+                        }
+                    ]
+                },
+            },
+        }
+    )
+
+    run = await CatalogueSyncService(session, provider_manager=manager).sync_provider_catalogue(
+        "vtugate",
+        family_code="data",
+    )
+    discovery = (await session.scalars(select(ProviderProductDiscovery))).one()
+    metadata = json.loads(discovery.source_metadata)
+
+    assert run.status == "succeeded", run.error_summary
+    assert metadata["provider_reported_catalogue_price"] == "9500"
+    assert metadata["provider_reported_catalogue_price_original"] == "9500"
+    assert metadata["provider_reported_currency"] == "NGN"
+
+
+@pytest.mark.asyncio
 async def test_vtugate_airtime_data_and_electricity_catalogues_are_normalized(session) -> None:
     await add_provider(session, "vtugate", "VTUGate")
 
