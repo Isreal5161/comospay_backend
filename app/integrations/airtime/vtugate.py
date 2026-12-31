@@ -332,7 +332,14 @@ class VTUGateProvider(VTUProvider):
 		return await self.fetch_services(service_type="tv")
 
 	async def fetch_cable_tv_bouquets(self, *, provider_code: str) -> dict[str, Any]:
-		raise NotImplementedError("VTUGate cable TV bouquet integration is not implemented yet.")
+		return await self.fetch_cable_tv_plans(provider_code=provider_code)
+
+	async def fetch_cable_tv_plans(self, *, provider_code: str) -> dict[str, Any]:
+		service_id = await self._resolve_service_id(service_type="tv", value=provider_code)
+		return await self._request(
+			path="/api/v1/fetchcableplans",
+			data={"service_id": service_id},
+		)
 
 	async def subscribe_tv(
 		self,

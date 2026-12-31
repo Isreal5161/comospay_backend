@@ -756,9 +756,10 @@ async def test_catalogue_price_without_currency_is_persisted_as_unverified(sessi
     discovery = await session.scalar(select(ProviderProductDiscovery))
     metadata = json.loads(discovery.source_metadata)
 
-    assert run.status == "succeeded_with_errors"
-    assert discovery.currency is None
-    assert metadata["price_validation"] == "currency_unverified"
+    assert run.status == "succeeded"
+    assert discovery.currency == "NGN"
+    assert metadata["provider_reported_currency"] == "NGN"
+    assert metadata["price_validation"] == "valid_format_unverified_semantics"
     assert run.deactivated_count == 0
     assert await session.scalar(select(func.count()).select_from(CustomerProduct)) == 0
 
@@ -1035,7 +1036,7 @@ async def test_aidapay_package_price_survives_discovery_storage(session) -> None
                     {
                         "package_name": "Glo 475GB",
                         "package_api_code": "glo-475gb",
-                        "package_price": "12000",
+                        "amount": "12000",
                         "currency": "NGN",
                     }
                 ],
@@ -1065,7 +1066,7 @@ async def test_aidapay_package_price_survives_discovery_storage(session) -> None
 
 
 @pytest.mark.asyncio
-async def test_vtugate_nested_data_plan_price_and_alt_amount_fields_are_normalized(session) -> None:
+async def test_vtugate_nested_data_plan_price_fields_are_normalized(session) -> None:
     await add_provider(session, "vtugate", "VTUGate")
 
     def services(service_type: str) -> dict[str, Any]:
@@ -1084,7 +1085,7 @@ async def test_vtugate_nested_data_plan_price_and_alt_amount_fields_are_normaliz
                         {
                             "plan_code": "glo-475gb",
                             "plan_name": "Glo 475GB",
-                            "plan_amount": "9500",
+                            "price": "9500",
                             "currency_code": "NGN",
                         }
                     ]
@@ -1104,6 +1105,62 @@ async def test_vtugate_nested_data_plan_price_and_alt_amount_fields_are_normaliz
     assert metadata["provider_reported_catalogue_price"] == "9500"
     assert metadata["provider_reported_catalogue_price_original"] == "9500"
     assert metadata["provider_reported_currency"] == "NGN"
+
+
+@pytest.mark.asyncio
+async def test_vtugate_tv_and_education_catalogues_are_normalized(session) -> None:
+    await add_provider(session, "vtugate", "VTUGate")
+    manager = FakeProviderManager(
+        {
+            "fetch_services": lambda service_type: {
+                "status": True,
+                "data": (
+                    [{"service_id": 401, "tv_name": "DSTV"}]
+                    if service_type == "tv"
+                    else [{"service_id": 501, "name": "WAEC"}]
+                ),
+            },
+            "fetch_cable_tv_plans": {
+                "status": True,
+                "data": {
+                    "cable_plans": [
+                        {"code": "yanga", "name": "Yanga", "price": 2950, "face_value": 2950, "service_id": 401}
+                    ]
+                },
+            },
+            "get_education_price": {
+                "status": True,
+                "data": {"provider_status": True, "type": "waec", "price": 3500, "face_value": 3500},
+            },
+        }
+    )
+    service = CatalogueSyncService(session, provider_manager=manager)
+
+    tv_run = await service.sync_provider_catalogue("vtugate", family_code="tv")
+    education_run = await service.sync_provider_catalogue("vtugate", family_code="education")
+    discoveries = (await session.scalars(select(ProviderProductDiscovery))).all()
+
+    assert tv_run.status == "succeeded", tv_run.error_summary
+    assert education_run.status == "succeeded", education_run.error_summary
+    assert len(discoveries) == 2
+    metadata_by_package = {
+        discovery.provider_package_identifier: json.loads(discovery.source_metadata)
+        for discovery in discoveries
+    }
+    tv_metadata = next(
+        metadata
+        for identifier, metadata in metadata_by_package.items()
+        if "yanga" in identifier
+    )
+    education_metadata = next(
+        metadata
+        for identifier, metadata in metadata_by_package.items()
+        if "waec" in identifier.lower()
+    )
+    assert tv_metadata["provider_reported_catalogue_price"] == "2950"
+    assert tv_metadata["provider_reported_currency"] == "NGN"
+    assert education_metadata["provider_reported_catalogue_price"] == "3500"
+    assert education_metadata["provider_reported_currency"] == "NGN"
 
 
 @pytest.mark.asyncio

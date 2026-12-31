@@ -115,7 +115,7 @@ class CatalogueSyncService:
         if provider_key == "aidapay":
             return family_key in {"airtime", "data", "electricity", "tv"}
         if provider_key == "vtugate":
-            return family_key in {"airtime", "data", "electricity"}
+            return family_key in {"airtime", "data", "electricity", "tv", "education"}
         if provider_key == "sogo":
             return family_key == "gift_cards"
         return False
@@ -126,10 +126,10 @@ class CatalogueSyncService:
         if provider_key == "clubconnect":
             return "ClubKonnect catalogue synchronization is deferred until its response contract is verified."
         if provider_key == "vtugate" and family_key == "tv":
-            return "VTUGate TV bouquet synchronization is not implemented."
+            return "VTUGate TV plan synchronization is supported through the Fetch Cable TV Plans operation."
         if provider_key == "vtung":
             return "VTU.ng is excluded until its adapter catalogue operations are implemented."
-        if family_key == "education":
+        if family_key == "education" and provider_key != "vtugate":
             return "Education catalogue synchronization is unavailable for the currently verified provider contracts."
         if not self.supports_catalogue_sync(provider_name, family_code):
             return "The requested provider/category catalogue synchronization capability is not supported."
@@ -151,9 +151,13 @@ class CatalogueSyncService:
                 elif provider_key == "vtung":
                     status_text = "excluded"
                 elif family_key == "education":
-                    status_text = "education catalogue unavailable"
+                    status_text = (
+                        "verified implementation"
+                        if provider_key == "vtugate"
+                        else "education catalogue unavailable"
+                    )
                 elif provider_key == "vtugate" and family_key == "tv":
-                    status_text = "TV bouquet operation unsupported"
+                    status_text = "verified implementation"
                 else:
                     status_text = "not implemented"
                 capabilities.append(
@@ -451,6 +455,10 @@ class CatalogueSyncService:
                         record,
                         ("package_api_code", "plan_code", "package_code", "bundle_code", "product_code", "code", "id"),
                     )
+                    plan_service_identifier = self._optional_text(
+                        record,
+                        ("service_id", "provider_service_identifier"),
+                    ) or network_identifier
                     discovery.candidates.append(
                         self._candidate(
                             family_code="data",
@@ -459,11 +467,12 @@ class CatalogueSyncService:
                             package_identifier=self._compose_identifier(network_identifier, identifier),
                             package_name=name,
                             service_mode="fixed_package",
-                            service_identifier=network_identifier,
+                            service_identifier=plan_service_identifier,
                             network_identifier=network_name,
                             provider_network_identifier=network_identifier,
                             operation="data_plan_catalogue",
                             allow_amount=True,
+                            default_currency="NGN",
                         )
                     )
                 except CatalogueSyncError as exc:
@@ -504,15 +513,20 @@ class CatalogueSyncService:
         return discovery
 
     async def _discover_tv(self, provider_key: str) -> _Discovery:
-        if provider_key != "aidapay":
-            raise CatalogueSyncError("TV bouquet discovery is not implemented for this provider")
-        providers = self._extract_records(await self._vtu(provider_key, "fetch_cable_tv_providers"))
+        if provider_key == "vtugate":
+            providers = self._extract_records(
+                await self._vtu(provider_key, "fetch_services", service_type="tv")
+            )
+        else:
+            providers = self._extract_records(
+                await self._vtu(provider_key, "fetch_cable_tv_providers")
+            )
         discovery = _Discovery()
         for provider in providers:
             try:
                 provider_name = self._required_text(
                     provider,
-                    ("provider_name", "cable_tv_name", "service_name", "name"),
+                    ("provider_name", "cable_tv_name", "tv_name", "network_name", "service_name", "name"),
                 )
                 provider_code = self._required_text(
                     provider,
@@ -522,13 +536,24 @@ class CatalogueSyncService:
                 discovery.errors.append(f"TV provider: {exc}")
                 continue
             try:
-                bouquets = self._extract_records(
-                    await self._vtu(
-                        provider_key,
-                        "fetch_cable_tv_bouquets",
-                        provider_code=provider_code,
+                if provider_key == "aidapay":
+                    bouquets = self._extract_records(
+                        await self._vtu(
+                            provider_key,
+                            "fetch_cable_tv_bouquets",
+                            provider_code=provider_code,
+                        )
                     )
-                )
+                elif provider_key == "vtugate":
+                    bouquets = self._extract_records(
+                        await self._vtu(
+                            provider_key,
+                            "fetch_cable_tv_plans",
+                            provider_code=provider_code,
+                        )
+                    )
+                else:
+                    raise CatalogueSyncError("TV bouquet discovery is not implemented for this provider")
             except (NoProviderAvailableError, CatalogueSyncError) as exc:
                 discovery.errors.append(self._safe_error(f"TV bouquets for {provider_name}", exc))
                 continue
@@ -558,6 +583,7 @@ class CatalogueSyncService:
                             provider_network_identifier=provider_code,
                             operation="tv_bouquet_catalogue",
                             allow_amount=True,
+                            default_currency="NGN",
                         )
                     )
                 except CatalogueSyncError as exc:
@@ -565,9 +591,59 @@ class CatalogueSyncService:
         return discovery
 
     async def _discover_education(self, provider_key: str) -> _Discovery:
-        raise CatalogueSyncError(
-            f"{provider_key} education service discovery is not implemented; provider service identifiers are required"
+        if provider_key != "vtugate":
+            raise CatalogueSyncError(
+                f"{provider_key} education service discovery is not implemented; provider service identifiers are required"
+            )
+        services = self._extract_records(
+            await self._vtu(provider_key, "fetch_services", service_type="education")
         )
+        discovery = _Discovery()
+        for service in services:
+            try:
+                service_name = self._required_text(
+                    service,
+                    ("provider_name", "service_name", "name", "type"),
+                )
+                service_identifier = self._required_text(
+                    service,
+                    ("service_id", "provider_code", "code", "id"),
+                )
+                priced = self._extract_records(
+                    await self._vtu(
+                        provider_key,
+                        "get_education_price",
+                        service_id=service_identifier,
+                    )
+                )
+            except (NoProviderAvailableError, CatalogueSyncError) as exc:
+                discovery.errors.append(self._safe_error(f"education price for {service_name}", exc))
+                continue
+            for record in priced:
+                try:
+                    name = self._required_text(
+                        record,
+                        ("description", "service_name", "name", "type"),
+                    )
+                    discovery.candidates.append(
+                        self._candidate(
+                            family_code="education",
+                            record=record,
+                            name=name,
+                            package_identifier=self._compose_identifier(service_identifier, name),
+                            package_name=name,
+                            service_mode="fixed_package",
+                            service_identifier=service_identifier,
+                            network_identifier=service_name,
+                            provider_network_identifier=service_identifier,
+                            operation="education_price_catalogue",
+                            allow_amount=True,
+                            default_currency="NGN",
+                        )
+                    )
+                except CatalogueSyncError as exc:
+                    discovery.errors.append(f"education price for {service_name}: {exc}")
+        return discovery
 
     async def _discover_gift_cards(self, provider_key: str) -> _Discovery:
         if provider_key != "sogo":
@@ -700,13 +776,30 @@ class CatalogueSyncService:
         provider_network_identifier: str | None,
         operation: str,
         allow_amount: bool,
+        default_currency: str | None = None,
     ) -> _Candidate:
         currency, price_metadata, price_issue = self._provider_price(
             record,
             allow_amount=allow_amount,
+            default_currency=default_currency,
         )
-        denomination = self._positive_decimal(record.get("denomination"))
-        if record.get("denomination") is not None and denomination is None:
+        denomination = next(
+            (
+                self._positive_decimal(record.get(field))
+                for field in ("denomination", "size_mb", "mb", "package_size_mb")
+                if record.get(field) is not None
+            ),
+            None,
+        )
+        denomination_source = next(
+            (
+                field
+                for field in ("denomination", "size_mb", "mb", "package_size_mb")
+                if record.get(field) is not None
+            ),
+            None,
+        )
+        if denomination_source is not None and denomination is None:
             price_issue = price_issue or "invalid denomination"
         validity_days = self._validity_days(record)
         metadata: dict[str, Any] = {
@@ -746,23 +839,17 @@ class CatalogueSyncService:
         record: dict[str, Any],
         *,
         allow_amount: bool,
+        default_currency: str | None = None,
     ) -> tuple[str | None, dict[str, Any], str | None]:
         keys = (
             "price",
             "price_amount",
             "provider_price",
             "catalogue_price",
-            "selling_price",
-            "retail_price",
-            "package_price",
-            "plan_price",
-            "plan_amount",
-            "bundle_price",
-            "cost",
-            "cost_price",
+            "amount",
         )
         if allow_amount:
-            keys = (*keys, "amount", "provider_amount")
+            keys = (*keys, "provider_amount")
 
         raw_price = next((record[key] for key in keys if record.get(key) is not None), None)
         if raw_price is None:
@@ -780,14 +867,6 @@ class CatalogueSyncService:
                             "price_amount",
                             "provider_price",
                             "catalogue_price",
-                            "selling_price",
-                            "retail_price",
-                            "package_price",
-                            "plan_price",
-                            "plan_amount",
-                            "bundle_price",
-                            "cost",
-                            "cost_price",
                         )
                         if container.get(key) is not None
                     ),
@@ -831,6 +910,10 @@ class CatalogueSyncService:
                 currency = currency_text
             else:
                 issue = "provider currency is invalid"
+        elif default_currency:
+            currency_text = str(default_currency).strip().upper()
+            if len(currency_text) == 3 and currency_text.isalpha():
+                currency = currency_text
 
         if raw_price is None:
             return currency, {}, issue
@@ -972,6 +1055,9 @@ class CatalogueSyncService:
                 raise CatalogueSyncError("provider reported a failed catalogue response")
             payload = response.get("data", response)
             if isinstance(payload, dict):
+                nested_data = payload.get("data")
+                if isinstance(nested_data, (list, dict)):
+                    payload = nested_data
                 for key in (
                     "providers",
                     "services",
@@ -981,6 +1067,7 @@ class CatalogueSyncService:
                     "bundles",
                     "packages",
                     "bouquets",
+                    "cable_plans",
                     "products",
                     "items",
                     "results",

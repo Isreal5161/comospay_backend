@@ -270,7 +270,13 @@ async def test_fetch_data_plans_success(provider: AidaPayProvider, patch_async_c
             {
                 "success": True,
                 "data": [
-                    {"package_name": "1GB", "package_api_code": "DATA-01", "provider_code": "mtn-data"}
+                    {
+                        "package_name": "1GB",
+                        "package_api_code": "DATA-01",
+                        "provider_code": "mtn-data",
+                        "amount": 470,
+                        "currency": "NGN",
+                    }
                 ],
             },
         ),
@@ -280,6 +286,7 @@ async def test_fetch_data_plans_success(provider: AidaPayProvider, patch_async_c
 
     assert result["success"] is True
     assert result["data"][0]["package_api_code"] == "DATA-01"
+    assert result["data"][0]["amount"] == 470
 
 
 @pytest.mark.asyncio

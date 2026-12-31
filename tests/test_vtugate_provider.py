@@ -251,6 +251,29 @@ async def test_fetch_cable_tv_providers_success(provider: VTUGateProvider, patch
 
 
 @pytest.mark.asyncio
+async def test_fetch_cable_tv_plans_success(provider: VTUGateProvider, patch_async_client: _FakeAsyncClient) -> None:
+    patch_async_client.queue = [
+        _FakeResponse(
+            200,
+            {
+                "status": True,
+                "data": {
+                    "cable_plans": [
+                        {"code": "yanga", "name": "Yanga", "price": 2950, "face_value": 2950, "service_id": 401}
+                    ]
+                },
+            },
+        ),
+    ]
+
+    result = await provider.fetch_cable_tv_plans(provider_code="401")
+
+    assert result["status"] is True
+    assert patch_async_client.calls[-1]["url"].endswith("/api/v1/fetchcableplans")
+    assert patch_async_client.calls[-1]["data"]["service_id"] == "401"
+
+
+@pytest.mark.asyncio
 async def test_get_education_price_success(provider: VTUGateProvider, patch_async_client: _FakeAsyncClient) -> None:
     patch_async_client.queue = [
         _FakeResponse(200, {"status": True, "message": "Price fetched", "data": [{"product_code": "waec", "price": 3500}]}),
