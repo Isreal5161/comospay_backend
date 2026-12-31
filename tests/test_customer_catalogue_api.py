@@ -298,9 +298,9 @@ def test_scal018_migration_documents_irreversible_history_downgrade():
     assert len(revision_ids) == len(set(revision_ids))
     assert all(parent in revisions for parent in revisions.values() if parent is not None)
     parents = {parent for parent in revisions.values() if parent is not None}
-    assert [revision for revision in revisions if revision not in parents] == [
-        "scal020_verified_provider_cost_evidence"
-    ]
+    heads = [revision for revision in revisions if revision not in parents]
+    assert heads == ["scal021_provider_connection_checks"]
+    assert revisions["scal021_provider_connection_checks"] == "scal020_verified_provider_cost_evidence"
 
 
 @pytest.mark.asyncio
